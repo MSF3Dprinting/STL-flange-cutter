@@ -781,9 +781,9 @@ def test_bad_winding_and_inside_out_are_repaired():
     (dict(LENGTHWISE, distribution={"mode": "spacing", "spacing": 1}), "spacing must be between"),
     (dict(LENGTHWISE, bolt="Pin"), "unknown bolt size"),
     (dict(LENGTHWISE, bolt="pin", params={"pin_diameter": 7}), "between 8 and 12"),
-    (dict(LENGTHWISE, bolt="pin", params={"pin_preload": 0.5}), "between 0 and 0.4"),
+    (dict(LENGTHWISE, bolt="pin", params={"pin_diameter": 12.5}), "pin size must be between 8 and 12"),
     (dict(LENGTHWISE, bolt="pin", params={"pin_hole_clearance": -0.3}), "between -0.2 and 0.5"),
-    (dict(LENGTHWISE, bolt="pin", params={"wall_gap": 11}), "gap pin head to wall"),
+    (dict(LENGTHWISE, bolt="pin", params={"wall_gap": 11}), "gap pin to wall"),
     (dict(LENGTHWISE, bolt="pin", count=0), "pin count must be between 1 and 100"),
 ])
 def test_bad_settings(raw, message):
@@ -826,13 +826,13 @@ def test_speed_on_100k_triangles(model_100k):
     print(f"\n100k triangles: preview {preview_s * 1000:.0f} ms, generate {generate_s:.2f} s")
     assert preview_s < 0.6 and generate_s < 6.0      # spec targets 0.3 s / 3 s; margin for slow CI runners
     assert all(reload_stl(p.stl()).is_watertight for p in res.parts)
-    spec = pins.PinSpec(8, 12.0, 0.1, 0.2)            # the largest pin file of a 100-pin cut
+    spec = pins.PinSpec(8, 12.0, 0.3)                 # the largest pin file of a 100-pin cut
     t = time.perf_counter()
     assert pins.pin_ok(spec) and cutter._prints_ok(stl_bytes(pins.plate(spec, 102)))
     assert time.perf_counter() - t < 1.5
 
 
-# ---------------------------------------------------------------- printed pins (1.1.0)
+# ---------------------------------------------------------------- printed pins with clips (1.1.0)
 PIN = dict(LENGTHWISE, bolt="pin")
 SLANT = {"plane": {"origin": [-30, 0, 0], "normal": [math.sqrt(0.5), math.sqrt(0.5), 0]}, "count": 8}
 TOP = {"plane": {"origin": [0, 0, 238.5], "normal": [0, 0, 1]}, "side": "outside", "count": 6}   # 1.5 mm under the top
@@ -847,163 +847,238 @@ def pin_derive(fastening="through_nut", **params):
     return bolts.derive("pin", fastening, bolts.check_params(params, "Cut 1", "pin"))
 
 
-def pin_in_plane(spec: pins.PinSpec, T: float, s: int, x=0.0, y=0.0, travel=0.0) -> Manifold:
-    """The pin in plane coordinates, head on side A (s = 1) or B (s = -1), its prongs moved in by `travel`.
-    Pin frame -> plane is a rotation for both signs, never a mirror."""
+def pin_in_plane(spec: pins.PinSpec, T: float, s: int, x=0.0, y=0.0, axis=(1.0, 0.0), lift=0.0,
+                 body_only=False) -> Manifold:
+    """The pin in plane coordinates, head on side A (s = 1) or B (s = -1), its x (outward) along `axis`, pulled
+    `lift` further through the stack (the head is not bent: `body_only` leaves it out). Pin frame -> plane is a
+    rotation for both signs, never a mirror."""
     p = pins.pin_solid(spec)
-    if travel:
-        halves = [(p ^ Manifold.cube((40, 80, 80)).translate((0 if sg > 0 else -40, -40, -20))).translate((-sg * travel, 0, 0))
-                  for sg in (1, -1)]
-        p = Manifold.batch_boolean(halves, OpType.Add)
-    m = np.array([[1, 0, 0, x], [0, -s, 0, y], [0, 0, -s, s * T]], float)
+    if body_only:
+        p = p ^ Manifold.cube((60, 60, 80)).translate((-30, -30, 0.05))
+    p = p.translate((0.0, 0.0, lift))
+    ux, uy = axis
+    m = np.array([[ux, s * uy, 0, x], [uy, -s * ux, 0, y], [0, 0, -s, s * T]], float)
     return p.transform(m)
 
 
 def test_pin_derived_values():
     d = pin_derive()
     assert d.kind == "pin" and d.bolt is None and d.fastening is None and not d.warnings
-    assert (d.thickness, d.bolt_line(), d.flange_width(7.0), d.envelope_r, d.min_spacing) == (6.0, 7.0, 15.0, 6.5, 14.0)
-    assert d.hole_d == pytest.approx(8.1) and d.protrusion == pytest.approx(2.63, abs=0.01)
-    assert d.pin.insert_room == pytest.approx(25.03) and d.grip == 12.0 and d.bolt_length is None
-    for dia, want in ((10, (6.0, 8.5, 18.0, 10.1)), (12, (8.0, 10.0, 21.0, 12.1))):
+    assert (d.thickness, d.bolt_line(), d.flange_width(7.0), d.min_spacing, d.along) == (6.0, 7.0, 15.0, 20.0, 9.0)
+    assert d.hole_d == pytest.approx(8.3) and d.protrusion == pytest.approx(5.95, abs=0.01)
+    assert d.pin.insert_room == pytest.approx(27.76) and d.grip == 12.0 and d.bolt_length is None
+    assert d.pin.far_room == pytest.approx(6.45) and d.pin.clip_box()[0] == -4.0   # the far side covers the pin's end
+    assert pins.PinSpec(12.0, 16.0, 0.3).clip_box()[0] == -6.0
+    for dia, want in ((10, (6.0, 8.5, 18.0, 10.3, 21.5)), (12, (8.0, 10.0, 21.0, 12.3, 23.0))):
         x = pin_derive(pin_diameter=dia)
         c = x.bolt_line()
-        assert (x.thickness, c, x.flange_width(c)) == want[:3] and x.hole_d == pytest.approx(want[3]) and not x.warnings
+        assert (x.thickness, c, x.flange_width(c)) == want[:3] and not x.warnings
+        assert (x.hole_d, x.min_spacing) == pytest.approx(want[3:])
     assert [bolts.pin_thickness(v) for v in (8, 10, 10.5, 11.7, 12)] == [6, 6, 7, 8, 8]
-    x = pin_derive(pin_hole_clearance=0.3, pin_preload=0.3)          # the fit values travel
-    assert (x.hole_d, x.pin.hole_clearance, x.pin.preload, x.pin.length) == pytest.approx((8.3, 0.3, 0.3, 16.93))
-    assert x.as_dict()["hole_diameter"] == pytest.approx(8.3)
+    x = pin_derive(pin_hole_clearance=0.4)                           # the fit value travels
+    assert (x.hole_d, x.pin.hole_clearance, x.pin.hole_w, x.pin.length) == pytest.approx((8.4, 0.4, 6.4, 19.756), abs=1e-3)
+    assert x.as_dict()["hole_diameter"] == pytest.approx(8.4) and x.as_dict()["pin"]["hole"] == pytest.approx([8.4, 6.4])
     x = pin_derive("nut_pocket", hole_diameter=5.0, hole_clearance=1.0, thickness=2.5)   # bolt values do not
-    assert x.hole_d == pytest.approx(8.1) and x.pocket_af is None
-    assert {w["code"] for w in x.warnings} == {"pin_flange_thin"}
-
-    def weak(**p):
-        return next(w["action"] for w in pin_derive(**p).warnings if w["code"] == "pin_weak")
-    assert "thicker" in weak(thickness=5)
-    assert "larger pin diameter" in weak(thickness=8) and "larger pin diameter" in weak(thickness=10)
-    assert "larger pin diameter" not in weak(thickness=20)           # a 12 mm pin holds only 31 N there
-    assert not pin_derive(thickness=6).warnings and not pin_derive(thickness=15, pin_diameter=12).warnings
+    assert x.hole_d == pytest.approx(8.3) and x.pocket_af is None and not x.warnings
+    assert "pin_preload" not in {p.key for p in bolts.PARAMS}
     with pytest.raises(TypeError):
-        pins.PinSpec(8, 12)                                          # no defaults: the fit values never get lost
-    with pytest.raises(CutError, match="gap pin head to wall must be between 0 and 10 mm"):
+        pins.PinSpec(8, 12)                                          # no defaults: the fit value never gets lost
+    with pytest.raises(CutError, match="gap pin to wall must be between 0 and 10 mm"):
         bolts.check_params({"wall_gap": 11}, "Cut 1", "pin")
     with pytest.raises(CutError, match="gap washer to wall must be between 0 and 10 mm"):
         bolts.check_params({"wall_gap": 11}, "Cut 1")
 
 
-@pytest.mark.parametrize("d, T, fit, preload", [
-    (8, 6, .1, .2), (8, 2, .1, .2), (8, 3.5, -.2, 0), (8, 20, .5, .4), (8.37, 4.55, .1, .2), (9.5, 6, 0, .1),
-    (10, 6, .1, .2), (10, 10, .3, .35), (11.2, 7, -.1, .2), (12, 8, .1, .2), (12, 2.5, .5, 0), (12, 20, .1, .4)])
-def test_pin_is_printable(d, T, fit, preload):
-    """Every pin the settings allow is one watertight body that lies on a flat side and needs no support."""
-    x = pin_derive(pin_diameter=d, thickness=T, pin_hole_clearance=fit, pin_preload=preload)
+def test_pin_design_check(monkeypatch):
+    """The design's own checks become a warning, so a later change of its values cannot slip through."""
+    monkeypatch.setattr(pins, "E_THICK", 3.0)                      # a stack range the steps cannot cover
+    (w,) = pin_derive().warnings
+    assert w["code"] == "pin_design" and "too small for the stack range" in w["message"]
+    assert "Leave Flange thickness empty" in w["action"] and not pin_words(w["message"] + w["action"])
+
+
+def test_pin_matches_the_design():
+    """The numbers of the design package (RETURN_SHEET tables 1 and 2) at d 8, T 6, extra hole size 0.3."""
+    s = pins.PinSpec(8.0, 12.0, 0.3)
+    m = pins.mechanics(s)
+    assert s.t0 == pytest.approx(1.506, abs=0.001) and m["pad_gap"] == pytest.approx(0.532, abs=0.001)
+    assert m["stiffness"] == pytest.approx(52.2, abs=0.05)
+    assert (s.n_pk, s.spare, s.c0, s.corner_z(8), s.z_floor, s.z_end) == pytest.approx((9, 0.05, 14.95, 13.35, 10.65, 16.95))
+    assert (s.x_corner(0), s.x_corner(8), s.rail_len, s.clip_len, s.clip_wid) == pytest.approx((2.8, -3.6, 8.2, 11.2, 12.3))
+    assert (s.length, s.head_len, s.head_h) == pytest.approx((19.756, 18.0, 2.806), abs=1e-3)
+    assert (m["pull"]["thin"], m["pull"]["designed"], m["pull"]["thick"]) == pytest.approx((20.9, 26.1, 26.1), abs=0.05)
+    assert m["pull_range"] == pytest.approx((18.3, 28.7), abs=0.05) and m["press"] == pytest.approx(36.6, abs=0.05)
+    assert m["hold"] >= 39.5 and m["strain_seated"] == pytest.approx(0.0133, abs=1e-4)
+    assert m["strain_pressed"] == pytest.approx(0.0170, abs=1e-4) and pins.problems(s) == []
+    for dev in np.linspace(-pins.E_THIN, pins.E_THICK, 151):        # every stack in the range locks, pulling
+        k, dh = pins.seat(s, dev)
+        assert pins.D0 - 1e-9 <= dh <= pins.D0 + pins.STEP + 1e-9
+    assert pins.seat(s, 1.3) is None                                 # too thick: no landing takes it
+    for d in (8, 9, 10, 11, 12):                                     # every size: within the strain limits
+        sp = pins.PinSpec(d, 12.0, 0.3)
+        assert pins.problems(sp) == [] and pins.mechanics(sp)["pull_range"] == pytest.approx((18.3, 28.7), abs=0.05)
+    hits = pins.head.cache_info().hits
+    pins.PinSpec(8.0, 16.0, 0.1).t0
+    assert pins.head.cache_info().hits == hits + 1                  # the spring depends on d only
+
+
+@pytest.mark.parametrize("d, T, fit", [
+    (8, 6, .3), (8, 2, .3), (8, 3.5, -.2), (8, 20, .5), (8.37, 4.55, .1), (9.5, 6, 0),
+    (10, 6, .3), (10, 10, .3), (11.2, 7, -.1), (12, 8, .3), (12, 2.5, .5), (12, 20, .1)])
+def test_pin_is_printable(d, T, fit):
+    """Every pin and clip the settings allow is one watertight body each, lies on its print face and needs no
+    support (45 deg at most, risers face up)."""
+    x = pin_derive(pin_diameter=d, thickness=T, pin_hole_clearance=fit)
     q = pins.q
     spec = x.pin
-    assert spec == pins.PinSpec(q(d), q(2 * T), q(fit), q(preload)) and pins.pin_ok(spec)
-    tm = reload_stl(stl_bytes(pins.pin_solid(spec).transform(pins.print_pose(spec))))
-    assert tm.is_watertight and tm.is_winding_consistent and tm.nondegenerate_faces().all()
-    assert len(mesh_io.to_manifold(tm).decompose()) == 1 and abs(tm.bounds[0][2]) < 1e-6
-    assert tm.bounds[1] - tm.bounds[0] == pytest.approx([spec.length, spec.head_d, spec.w], abs=0.05)
-    nz, zmin = tm.face_normals[:, 2], tm.triangles[:, :, 2].min(axis=1)
-    assert tm.area_faces[(nz < -0.999) & (zmin < 1e-6)].sum() > 30                       # on its flat side
-    assert tm.area_faces[(nz < -math.cos(math.radians(45))) & (zmin > 0.1)].sum() < 0.01   # nothing to support
+    assert spec == pins.PinSpec(q(d), q(2 * T), q(fit)) and pins.pin_ok(spec) and not x.warnings
+    shapes = ((pins.pin_solid(spec).transform(pins.print_pose(spec)), [spec.length, spec.head_len, spec.d], 30),
+              (pins.clip_solid(spec), [spec.clip_len, spec.clip_wid, pins.CLIP_H], 60))
+    for solid, size, flat in shapes:
+        tm = reload_stl(stl_bytes(solid))
+        assert tm.is_watertight and tm.is_winding_consistent and tm.nondegenerate_faces().all()
+        assert len(mesh_io.to_manifold(tm).decompose()) == 1 and abs(tm.bounds[0][2]) < 1e-6
+        assert tm.bounds[1] - tm.bounds[0] == pytest.approx(size, abs=0.05)
+        nz, zmin = tm.face_normals[:, 2], tm.triangles[:, :, 2].min(axis=1)
+        assert tm.area_faces[(nz < -0.999) & (zmin < 1e-6)].sum() > flat                         # on its face
+        assert tm.area_faces[(nz < -math.cos(math.radians(45)) - 1e-3) & (zmin > 0.1)].sum() < 0.01   # no support
 
 
-def test_slot_rule_and_mechanics():
-    for d in (8, 10, 12):
-        spec = pins.PinSpec(d, 2 * bolts.pin_thickness(d), 0.1, 0.2)
-        m, (s0, s1) = pins.mechanics(spec), spec.slot
-        assert m["strain"] <= pins.DESIGN_STRAIN + 1e-4 and m["push_in"] <= pins.PUSH_MAX + 0.5
-        assert m["pull_out"] >= pins.PULL_MIN and pins.SLOT_MIN <= s0 and s1 <= spec.slot_max + 0.01
-    assert pins.mechanics(pins.PinSpec(8, 7.0, 0.1, 0.2))["strain"] > pins.STRAIN_LIMIT
-    hits = pins.mechanics.cache_info().hits
-    pins.mechanics(pins.PinSpec(8, 12.0, 0.1, 0.2))
-    assert pins.mechanics.cache_info().hits == hits + 1
+def test_clip_finds_its_step():
+    """Head pressed flat, the clip slides in from outside without touching the pin and stops at a riser; let
+    go, the roof rests on its teeth (contact, no overlap) and pulls; pushed further it hits the riser."""
+    s = pins.PinSpec(8.0, 12.0, 0.3)
+    body = pins.pin_solid(s) ^ Manifold.cube((60, 60, 80)).translate((-30, -30, 0.05))   # the head is not bent here
+    clip = pins.clip_solid(s)
+    for dev in (-0.3, 0.0, 0.5, 1.0, 1.2):
+        k, dh = pins.seat(s, dev)
+        z = s.grip + dev
+        pressed = body.translate((0, 0, pins.D_STOP))
+        for x in np.arange(s.d / 2 + 0.6, s.x_corner(k) - 1e-6, -0.2):     # sliding in, head pressed
+            assert (pressed ^ clip.translate((x, 0, z))).volume() < 1e-3, (dev, x)
+        # the next riser stands 0.05-0.2 mm into the teeth's way (k is the deepest landing that fits): a
+        # stop, though a firm push past the stop pads can skip one step (the design: up to 31 N)
+        assert (pressed ^ clip.translate((s.x_corner(k) - 0.3, 0, z))).volume() > 1e-3
+        fitted = body.translate((0, 0, dh))
+        seated = clip.translate((s.x_corner(k), 0, z))
+        assert (fitted ^ seated.translate((0.02, 0, -0.02))).volume() < 1e-3                # contact only
+        assert (fitted ^ seated).volume() < 0.05
+        assert (fitted ^ seated.translate((0, 0, 0.05))).volume() > 1e-3                     # it is what holds
+        assert (fitted ^ seated.translate((-0.3, 0, 0))).volume() > 0.01                    # no deeper step
+        assert (seated ^ Manifold.cube((60, 60, z)).translate((-30, -30, 0))).volume() < 1e-6   # on the far face
 
 
 @pytest.mark.parametrize("d, T", [(8, 6.0), (10, 6.0), (12, 8.0)])
 @pytest.mark.parametrize("s", [1, -1])
 def test_pin_sits_in_its_hole(d, T, s):
-    """The pin overlaps its drilled stack only in the preload zone (the catch pulls the halves together);
-    with the prongs pushed in by the barb's travel, or by the preload, it does not overlap at all."""
-    spec = pins.PinSpec(d, 2 * T, 0.1, 0.2)
-    stack = Manifold.cube((30, 30, 2 * T)).translate((-15, -15, -T)) - pins.hole_cutter(spec, T, s)
-    over = (pin_in_plane(spec, T, s) ^ stack).volume()
-    band = pins.pin_solid(spec) ^ Manifold.cube((40, 40, spec.grip + 0.01 - spec.z_catch + 0.01)).translate(
-        (-20, -20, spec.z_catch - 0.01))
-    m = np.array([[1, 0, 0, 0], [0, -s, 0, 0], [0, 0, -s, s * T]], float)
-    assert 0 < over < 0.25 and (band.transform(m) ^ stack).volume() == pytest.approx(over, abs=1e-3)
-    for travel in (spec.barb - (spec.hole_d - spec.d) / 2, spec.preload):
-        assert (pin_in_plane(spec, T, s, travel=travel) ^ stack).volume() < 1e-3
+    """The pin fits its keyed hole turned with the flange, and only one way round: turned 180 deg its small
+    bevels run into the hole's big ones."""
+    spec = pins.PinSpec(d, 2 * T, 0.3)
+    for deg in (0.0, 37.0):
+        u = (math.cos(math.radians(deg)), math.sin(math.radians(deg)))
+        m = np.array([[u[0], -u[1], 0, 0], [u[1], u[0], 0, 0], [0, 0, 1, 0]], float)
+        stack = Manifold.cube((40, 40, 2 * T)).translate((-20, -20, -T)) - pins.hole_cutter(spec, T, s).transform(m)
+        assert (pin_in_plane(spec, T, s, axis=u) ^ stack).volume() < 1e-3
+        assert (pin_in_plane(spec, T, s, axis=u, lift=pins.D_STOP, body_only=True) ^ stack).volume() < 1e-3
+        wrong = pin_in_plane(spec, T, s, axis=(-u[0], -u[1]), body_only=True)
+        assert (wrong ^ stack).volume() > 1.0
 
 
 def test_pin_plate_and_fit_test():
-    spec = pins.PinSpec(8, 12.0, 0.1, 0.2)
+    spec = pins.PinSpec(8, 12.0, 0.3)
     plate = pins.plate(spec, 14)
     data = stl_bytes(plate)
     assert cutter._prints_ok(data)
     bodies = mesh_io.to_manifold(reload_stl(data)).decompose()
-    assert len(bodies) == 14 and all(abs(b.bounding_box()[2]) < 1e-6 for b in bodies)
+    assert len(bodies) == 28 and all(abs(b.bounding_box()[2]) < 1e-6 for b in bodies)
+    vols = sorted(round(b.volume()) for b in bodies)
+    assert vols == sorted([round(pins.pin_solid(spec).volume())] * 14 + [round(pins.clip_solid(spec).volume())] * 14)
     x0, y0, _, x1, y1, _ = plate.bounding_box()
     assert max(x1 - x0, y1 - y0) <= pins.PLATE_MAX
-    x0, y0, _, x1, y1, _ = pins.plate(pins.PinSpec(12, 16.0, 0.1, 0.2), 102).bounding_box()
+    x0, y0, _, x1, y1, _ = pins.plate(pins.PinSpec(12, 16.0, 0.3), 102).bounding_box()
     assert x1 - x0 <= pins.PLATE_MAX < y1 - y0          # rows stay within the sheet; deeper plates warn
     ft = pins.fit_test(spec, 6.0)
     assert reload_stl(stl_bytes(ft)).is_watertight
     parts = sorted(ft.decompose(), key=lambda b: -b.volume())
-    assert len(parts) == 3 and all(abs(b.bounding_box()[2]) < 1e-6 for b in parts)
-    hole = math.pi * (spec.hole_d / 2) ** 2 * 6.0
-    assert all(sq.volume() == pytest.approx(24 * 24 * 6 - hole, rel=0.02) for sq in parts[:2])
+    assert len(parts) == 4 and all(abs(b.bounding_box()[2]) < 1e-6 for b in parts)
+    hole = Polygon(pins.bar_section(spec, 0.3)).area * 6.0
+    rib = (pins.RIB_OUT + pins.RIB_IN) * 24 * (6 + pins.RIB_H) - pins.RIB_IN * 24 * 6
+    assert parts[0].volume() == pytest.approx(15 * 24 * 6 - hole + rib, rel=0.02)          # far side
+    assert parts[1].volume() == pytest.approx(15 * 24 * 6 - hole + rib, rel=0.02)          # head side: a rib too
+    for piece in parts[:2]:                                   # the rib on the wall side (low x), as the wall
+        x0, _, _, x1, _, z1 = piece.bounding_box()
+        assert z1 == pytest.approx(6 + pins.RIB_H) and x1 - x0 == pytest.approx(15 + pins.RIB_OUT)
     assert parts[2].volume() == pytest.approx(pins.pin_solid(spec).volume(), rel=1e-3)
+    assert parts[3].volume() == pytest.approx(pins.clip_solid(spec).volume(), rel=1e-3)
 
-    def hole_at_top(square):
-        g = cutter._cs_to_shapely(square.slice(5.9))
+    def hole_at_top(piece, z):
+        g = cutter._cs_to_shapely(piece.slice(z))
         return sum(Polygon(r).area for poly in getattr(g, "geoms", [g]) for r in poly.interiors)
-    bevelled, sharp = sorted(parts[:2], key=lambda b: b.bounding_box()[0])     # the head-side square lies left
-    assert hole_at_top(bevelled) > 1.1 * hole_at_top(sharp)
+    assert hole_at_top(parts[1], 5.9) > 1.1 * hole_at_top(parts[0], 5.9)      # the head-side piece's bevel
 
 
-def hole_area(part, plane, x, y, z) -> float:
+def hole_ring(part, plane, x, y, z) -> Polygon:
     g = cutter._cs_to_shapely(part.solid.transform(plane.to_plane()).slice(z))
     rings = [Polygon(r) for poly in getattr(g, "geoms", [g]) for r in poly.interiors]
-    return next(r for r in rings if r.contains(Point(x, y))).area
+    return next(r for r in rings if r.contains(Point(x, y)))
 
 
 @pytest.mark.parametrize("half, fastening", [("A", "through_nut"), ("B", "nut_pocket")])
 def test_pin_cut(model, cavity, half, fastening):
-    """Outside (check_parts counts an Inside flange as material in the cavity): watertight parts with pin
-    holes, bevelled on the head side only, the pin file and the fit test; every pin fits its hole."""
+    """Outside (check_parts counts an Inside flange as material in the cavity): watertight parts with keyed pin
+    holes turned with the flange, bevelled on the head side only, the pin file and the fit test; every pin
+    fits its hole."""
     cs = cuts(dict(PIN, nut_pocket_half=half, fastening=fastening))
     res = cutter.generate(model, cs)
-    lay, d, plane = res.lays[0], cs[0].d, res.secs[0].plane
+    lay, d, sec = res.lays[0], cs[0].d, res.secs[0]
+    plane = sec.plane
     assert [p.name for p in res.parts] == ["A", "B"]
     check_parts(res, model, cavity, cs)
     assert (lay.c, lay.W, d.thickness) == (7.0, 15.0, 6.0) and len(lay.pts) == 8
     assert not {w["code"] for w in res.warnings} & {"pin_no_room", "bolts_blocked", "pin_fit"}
     (plate,) = res.pins
     assert (plate.cut, plate.needed, plate.spares, plate.count, plate.head_side) == (0, 8, 2, 10, half)
-    assert len(mesh_io.to_manifold(reload_stl(plate.stl())).decompose()) == 10
+    assert len(mesh_io.to_manifold(reload_stl(plate.stl())).decompose()) == 20
     assert [f.cuts for f in res.fit_tests] == [[0]]
-    s, T, (x, y) = (1 if half == "A" else -1), d.thickness, lay.pts[3]
+    s, T = (1 if half == "A" else -1), d.thickness
     head = next(p for p in res.parts if p.signature == half)
-    barb = next(p for p in res.parts if p.signature != half)
-    a = d.hole_d / 2
-    plain = 48 * a * a * math.tan(math.pi / 48)          # the circumscribed 48-gon
-    assert hole_area(head, plane, x, y, s * (T - 0.3)) > 1.1 * plain                       # the bevel
-    assert hole_area(barb, plane, x, y, -s * (T - 0.3)) == pytest.approx(plain, rel=0.01)   # sharp: the catch
-    for part, z in ((head, s * T / 2), (barb, -s * T / 2)):
-        assert hole_area(part, plane, x, y, z) == pytest.approx(plain, rel=0.01)             # no nut pocket
-    for part, z in ((head, s * 0.2), (barb, -s * 0.2)):
-        assert hole_area(part, plane, x, y, z) > 1.02 * plain                              # the joint bevel
+    far = next(p for p in res.parts if p.signature != half)
+    plain = Polygon(pins.bar_section(d.pin, d.pin.hole_clearance))
+    for i in (0, 3, 7):
+        (x, y), (ux, uy) = lay.pts[i], lay.axes[i]
+        # the axis points away from the wall, and the hole is the bar section turned that way (big bevels to the wall)
+        assert shapely.distance(sec.area, Point(x + ux, y + uy)) > shapely.distance(sec.area, Point(x, y))
+        ring = hole_ring(head, plane, x, y, s * T / 2)
+        bar = np.asarray(plain.exterior.coords)
+        want = Polygon(np.c_[x + ux * bar[:, 0] - uy * bar[:, 1], y + uy * bar[:, 0] + ux * bar[:, 1]])
+        assert ring.symmetric_difference(want).area < 0.02 * plain.area
+        assert hole_ring(head, plane, x, y, s * (T - 0.3)).area > 1.1 * plain.area            # the bevel
+        assert hole_ring(far, plane, x, y, -s * (T - 0.3)).area == pytest.approx(plain.area, rel=0.01)   # sharp
+        assert hole_ring(far, plane, x, y, -s * T / 2).area == pytest.approx(plain.area, rel=0.01)       # no pocket
+        for part, z in ((head, s * 0.2), (far, -s * 0.2)):
+            assert hole_ring(part, plane, x, y, z).area > 1.02 * plain.area                  # the joint bevel
     union = Manifold.batch_boolean([p.solid for p in res.parts], OpType.Add)
-    for px, py in lay.pts:                       # only the preload zone overlaps, as in the bare stack
-        pin = pin_in_plane(d.pin, T, s, px, py).transform(plane.to_world())
-        assert (pin ^ union).volume() == pytest.approx(0.108, abs=0.01)
+    for (px, py), u in zip(lay.pts, lay.axes):          # every pin fits its hole, free and pressed
+        for lift, only in ((0.0, False), (pins.D_STOP, True)):
+            pin = pin_in_plane(d.pin, T, s, px, py, tuple(u), lift, only).transform(plane.to_world())
+            assert (pin ^ union).volume() < 1e-3
+
+
+def test_clips_must_not_meet(model):
+    """Round a hollow the clips of neighbouring pins point at each other: a warning when their paths overlap."""
+    ring = {"plane": {"origin": [0, 0, 120], "normal": [0, 0, 1], "x_axis": [1, 0, 0]}, "bolt": "pin"}
+    for side, n, want in (("inside", 10, True), ("inside", 6, False), ("outside", 14, False)):
+        (c,) = cutter.preview(model, cuts(dict(ring, side=side, count=n)))["cuts"]
+        close = [w for w in c["warnings"] if w["code"] == "pin_clips_close"]
+        assert bool(close) == want, (side, n, c["warnings"])
+        if want:
+            assert "would run into each other" in close[0]["message"] and not pin_words(close[0]["message"])
 
 
 def test_pins_need_the_full_flange(model):
     res = cutter.generate(model, cuts(dict(TOP, bolt="pin")))
-    assert "pin_fit" in {w["code"] for w in res.warnings}
+    w = next(w for w in res.warnings if w["code"] == "pin_fit")
+    assert "pin head or its clip" in w["message"]
 
 
 def test_pin_and_bolt_cuts_cross(model, cavity):
@@ -1015,7 +1090,7 @@ def test_pin_and_bolt_cuts_cross(model, cavity):
     codes = {w["code"] for w in res.warnings}
     assert not codes & {"joint_unbolted", "part_unbolted"}
     side = next(w for w in res.warnings if w["code"] == "pin_holes_sideways")
-    assert "parts A, B, C and D" in side["message"]
+    assert "parts A, B, C and D" in side["message"] and "flat file" in side["action"]
     assert {h["spec"].split()[0] for h in cutter.hardware(res.cuts, res.lays)} == {"M4"}
     assert all(p.pins > 0 and p.bolts > 0 for p in res.parts)
     report = cutter.report_text(res, "demo_mold.stl", "x", "1.1.0", {p.name: f"{p.name}.stl" for p in res.parts})
@@ -1027,11 +1102,16 @@ def test_pin_report_and_hardware(model):
     assert cutter.hardware(res.cuts, res.lays) == []
     report = cutter.report_text(res, "demo_mold.stl", "x", "1.1.0", {"A": "a.stl", "B": "b.stl"}, {1: "p.stl"},
                                 {1: "f.stl"})
-    for text in ("Pins:", "p.stl", "f.stl", "10 pins (8 + 2 spares)", "nothing to buy", "joins: A-B (8 pins)",
-                 "pushed in from part B", "The fit test", "Extra pin hole size 0.2, then 0.3",
-                 "Pin preload 0.1, then 0", "To take a pin out"):
+    for text in ("Pins:", "p.stl", "f.stl", "10 pins and 10 clips (8 + 2 spares)", "nothing to buy",
+                 "joins: A-B (8 pins)", "pushed in from part B", "printed pins with clips, 8 mm, 19.8 mm long",
+                 "holes 8.3 x 6.3 mm, keyed, bevelled on part B", "The fit test", "two flange pieces, one pin and one clip",
+                 "the ribs on the same side", "flat side against", "open end first", "Keep it pushed in",
+                 "more than 1.2 mm over twice the flange",
+                 "Extra pin hole size 0.4, then 0.5", "Extra pin hole size 0.2, then 0.1", "Press the head flat",
+                 "from the flange's outer edge", "To take a pin out"):
         assert text in report, text
-    assert "Keep each cut's pins apart" not in report and not pin_words(report)
+    assert "Keep each cut's pins" not in report and not pin_words(report)
+    assert not re.search(r"snap|barb|prong|pliers|preload", report, re.I)
     assert cutter.report_text(res, "demo_mold.stl", "x", "1.1.0", {})          # five arguments still work
     shell, mid = cone_shell(lean=30)
     cone = mesh_io.load_stl(plain_stl(shell), "cone.stl")
@@ -1054,8 +1134,9 @@ def test_pin_report_and_hardware(model):
 def test_pin_plate_warning(model, monkeypatch):
     monkeypatch.setattr(pins, "PLATE_MAX", 40.0)
     res = cutter.generate(model, cuts(PIN))
-    assert "pin_plate_large" in {w["code"] for w in res.warnings}
-    assert len(mesh_io.to_manifold(reload_stl(res.pins[0].stl())).decompose()) == 10
+    w = next(w for w in res.warnings if w["code"] == "pin_plate_large")
+    assert w["message"].startswith("The pins and clips of cut 1 take")
+    assert len(mesh_io.to_manifold(reload_stl(res.pins[0].stl())).decompose()) == 20
     monkeypatch.setattr(cutter, "_prints_ok", lambda data: False)
     res = cutter.generate(model, cuts(PIN))
     texts = [w["message"] for w in res.warnings if w["code"] == "pins_not_watertight"]
@@ -1069,32 +1150,36 @@ def test_two_pin_cuts(model):
     assert cutter.summary(res)["pins"][1]["same_as"] == 1
     assert [f.cuts for f in res.fit_tests] == [[0, 1]]
     report = cutter.report_text(res, "m.stl", "x", "1.1.0", {}, {1: "p1.stl", 2: "p2.stl"}, {1: "f.stl"})
-    assert "Fit test for cuts 1 and 2" in report and "the same pins as cut 1" in report
-    assert "Keep each cut's pins apart" not in report
+    assert "Fit test for cuts 1 and 2" in report and "the same as cut 1" in report
+    assert "Keep each cut's pins" not in report
     res = cutter.generate(model, cuts(PIN, dict(across, params={"thickness": 8})))     # (b) longer pins
-    assert [round(p.spec.length, 2) for p in res.pins] == [17.03, 21.03]
+    assert [round(p.spec.length, 2) for p in res.pins] == [19.76, 23.76]
     assert cutter.summary(res)["pins"][1]["same_as"] is None
     assert [(f.cuts, f.thickness) for f in res.fit_tests] == [([0], 6.0), ([1], 8.0)]
     report = cutter.report_text(res, "m.stl", "x", "1.1.0", {}, {1: "p1.stl", 2: "p2.stl"}, {1: "f1.stl", 2: "f2.stl"})
-    assert "Keep each cut's pins apart" in report
-    assert any(w["code"] == "pin_weak" and w["message"].startswith("Cut 2") for w in res.warnings)
+    assert "Keep each cut's pins and clips apart" in report
+    assert not {w["code"] for w in res.warnings} & {"pin_design"}
 
 
 def test_pins_need_room_to_go_in(mask, mixed, model):
-    """A pin goes in only along its axis, from the head side: about 25 mm free there (decision 69). Only a
-    warning, and the blocked pins are marked in the 2D view: the user decides."""
+    """A pin goes in only along its axis, from the head side: about 28 mm free there over its head (decision
+    69); its clip slides in from the flange's outer edge on the other side. Only warnings, and the blocked
+    pins are marked in the 2D view: the user decides."""
     for half, want in (("B", True), ("A", False)):
-        (c,) = cutter.preview(mask, cuts(dict(SLANT, side="inside", bolt="pin", nut_pocket_half=half)))["cuts"]
+        (c,) = cutter.preview(mask, cuts(dict(SLANT, side="inside", bolt="pin", count=6,
+                                              nut_pocket_half=half)))["cuts"]
+        assert c["error"] is None, c["error"]
         room = [w for w in c["warnings"] if w["code"] == "pin_no_room"]
         assert bool(room) == want, (half, c["warnings"])
         if want:
-            assert "pin 1, 2, 3, 4, 5, 6, 7, 8 " in room[0]["message"]
+            assert "pin 1, 2, 3, 4, 5, 6 " in room[0]["message"]
             assert room[0]["action"] == "Move or rotate the cut, or use bolts on this cut."
             assert all(b["blocked"] for b in c["bolts"])               # marked in the 2D view
+        assert all(len(b["axis"]) == 2 for b in c["bolts"]) and c["derived"]["pin"]["head"] == [18.0, 8.0]
     a = math.radians(175)
     for half in ("A", "B"):
         (c,) = cutter.preview(mixed, cuts({"plane": {"origin": [0, 0, 25], "normal": [-math.sin(a), math.cos(a), 0]},
-                                           "side": "inside", "count": 4, "bolt": "pin", "nut_pocket_half": half}))["cuts"]
+                                           "side": "inside", "count": 2, "bolt": "pin", "nut_pocket_half": half}))["cuts"]
         room = [w for w in c["warnings"] if w["code"] == "pin_no_room"]
         assert room and f"pin {', '.join(str(i + 1) for i in range(c['count']))} " in room[0]["message"], half
     # the advice: the other head side is named only when it would work for all of those pins
@@ -1107,15 +1192,23 @@ def test_pins_need_room_to_go_in(mask, mixed, model):
     lay.blocked, lay.warnings = [0, 1], []
     cutter._pin_room(cs[0], sec, lay)
     (w,) = lay.warnings
-    assert "pin 1, 2 in from the other side" in w["message"] and "25 mm" in w["message"]
+    assert "pin 1, 2 in from the other side" in w["message"] and "28 mm" in w["message"]
     assert w["action"] == "Choose Pin heads on: Arrow side, or move the cut."
     sec.shadows[(1, room)] = disc
     lay.warnings = []
     cutter._pin_room(cs[0], sec, lay)
     assert lay.warnings[0]["action"] == "Move or rotate the cut, or use bolts on this cut."
+    # the clip's path reaches out past the flange edge: mold there blocks the clip, not the pin
+    x, y = lay.pts[2] + 12.0 * lay.axes[2]
+    sec.shadows = {(1, h): Point(x, y).buffer(1.0), (-1, h): None, (1, room): None, (-1, room): None}
+    lay.blocked, lay.warnings = [2], []
+    cutter._pin_room(cs[0], sec, lay)
+    (w,) = lay.warnings
+    assert w["code"] == "bolts_blocked" and "the clip at pin 3" in w["message"]
+    assert cutter._blocked(sec, cs[0], lay.pts, lay.axes)[0] == [2]
     # review: a switch that would only block the other pins is not advised
     (c,) = cutter.preview(model, cuts({"plane": {"origin": [6.6, 0, 120], "normal": [1, 0, 0]}, "side": "inside",
-                                       "count": 8, "bolt": "pin", "nut_pocket_half": "A"}))["cuts"]
+                                       "count": 6, "bolt": "pin", "nut_pocket_half": "A"}))["cuts"]
     (w,) = [w for w in c["warnings"] if w["code"] == "pin_no_room"]
     assert w["action"] == "Move or rotate the cut, or use bolts on this cut."
     # review: two pin cuts whose heads face each other leave no room; the action offers the other side
@@ -1126,6 +1219,22 @@ def test_pins_need_room_to_go_in(mask, mixed, model):
     for c in pv["cuts"]:
         w = next(w for w in c["warnings"] if w["code"] == "no_bolts")
         assert "Pin heads on" in w["action"] and not pin_words(w["message"] + " " + w["action"])
+
+
+def test_pin_boxes_turn_with_the_flange(model):
+    """Pins keep away from other cuts by the box that reaches furthest towards them: across the flange of a
+    perpendicular cut that is the head, half its length (+0.5) along the flange; bolts keep their washer
+    radius (+0.5)."""
+    across = {"plane": {"origin": [0, 0, 120], "normal": [0, 0, 1], "x_axis": [1, 0, 0]}, "count": 6, "bolt": "M4"}
+    for bolt in ("pin", "M4"):
+        cs = cuts(dict(LENGTHWISE, bolt=bolt, count=8), across)
+        pl = cutter.plan(model, cs)
+        near = np.abs(pl.secs[0].plane.world(pl.lays[0].pts)[:, 2] - 120.0).min()
+        o = cs[1].d
+        side = cs[0].d.along + 0.5 if bolt == "pin" else cs[0].d.envelope_r
+        assert near >= side + o.thickness + o.protrusion + 0.5 - 0.6, (bolt, near)     # samples every SAMPLE mm
+        if bolt == "pin":
+            assert side > cs[0].d.envelope_r                     # more than a disc of the pin's own width
 
 
 def test_a_narrowing_wall_blocks_the_tools():
@@ -1139,18 +1248,28 @@ def test_a_narrowing_wall_blocks_the_tools():
     (c,) = cutter.preview(cone, cuts(dict(level, bolt="pin", nut_pocket_half="A")))["cuts"]
     assert "pin_no_room" in {w["code"] for w in c["warnings"]}
     (c,) = cutter.preview(cone, cuts(dict(level, bolt="pin", nut_pocket_half="B")))["cuts"]
-    assert "take it out" in next(w for w in c["warnings"] if w["code"] == "bolts_blocked")["message"]
+    assert "slide it in" in next(w for w in c["warnings"] if w["code"] == "bolts_blocked")["message"]
     sq = lambda a, b, cw=False: np.array([(a, a), (b, a), (b, b), (a, b)][::-1 if cw else 1], float)   # noqa: E731
     g = cutter._cs_to_shapely(CrossSection([sq(0, 40), sq(10, 30, cw=True), sq(15, 25)]))
     assert g.area == pytest.approx(40 ** 2 - 20 ** 2 + 10 ** 2)
 
 
 def test_pins_keep_the_least_blocked_step():
-    """When every step is blocked, a pin cut keeps the step with the least mold in its tool discs; bolts
+    """When every step is blocked, a pin cut keeps the step with the least mold in its tool boxes; bolts
     keep the first step, as in 1.0.x (decisions 16 and 71)."""
-    for lean, bolt, moved in ((20, "pin", 6), (30, "M4", 0)):
+    for lean, bolt in ((25, "pin"), (30, "M4")):
         shell, mid = cone_shell(lean=lean)
         cone = mesh_io.load_stl(plain_stl(shell), "cone.stl")
         cs = cuts({"plane": {"origin": [0, 0, mid], "normal": [0, 0, 1]}, "side": "outside", "count": 8, "bolt": bolt})
         lay = cutter.plan(cone, cs).lays[0]
-        assert lay.blocked and lay.moved == moved, (bolt, lay.moved, lay.blocked)
+        assert lay.blocked, bolt
+        if bolt == "M4":
+            assert lay.moved == 0
+            continue
+        sec, ranks = cutter.section(cone, cs[0]), []
+        for k in range(cutter.GAP_STEPS + 1):        # the kept step has the fewest blocked pins, then the least mold
+            c = cs[0].d.bolt_line(k)
+            pts = cutter._place_bolts(cs[0], *cutter._bolt_lines(cs[0], sec, c, [])[1:])[0]
+            blocked, over = cutter._blocked(sec, cs[0], pts, cutter._pin_axes(sec, pts, c))
+            ranks.append((len(blocked), round(over, 1)))
+        assert lay.moved > 0 and ranks[int(lay.moved)] == min(ranks), (lay.moved, ranks)

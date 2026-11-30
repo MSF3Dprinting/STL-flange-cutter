@@ -10,11 +10,11 @@ itself.
 
 Flange Cutter cuts the mold and adds a **flange** along every cut: a flat rim that grows from one
 face of the wall, normally the outside. Bolts go through the flanges of the two parts and hold them
-together. If you have no bolts, Flange Cutter can make printed snap pins instead. The other face of
+together. If you have no bolts, Flange Cutter can make printed pins with clips instead. The other face of
 the wall, the mold surface, stays clean.
 
 You can make one cut, or several cuts at any angle. You get one STL file per part, ready to print,
-and a list of the bolts, nuts and washers you need, or the pins to print.
+and a list of the bolts, nuts and washers you need, or the pins and clips to print.
 
 Flange Cutter works offline. Your files stay on your computer.
 
@@ -136,7 +136,7 @@ the face you chose.
 
 ### Step 4: Bolts or pins, and flange
 
-- **Bolt size or pin**: M3, M4, M5 or M6, or **Pin** for printed snap pins (see below).
+- **Bolt size or pin**: M3, M4, M5 or M6, or **Pin** for printed pins with clips (see below).
 - **Bolts**: choose **Number of bolts** (click **Suggest** for about one bolt every 50 mm), or
   **Spacing**, the distance between bolts in mm.
 - **Fastening**:
@@ -155,23 +155,25 @@ with a wrong value turns red.
 
 ![Step 4: bolts and flange, with Advanced open](screenshots/04-bolts.png)
 
-**Pin** makes printed snap pins instead of bolts: you need no bolts, nuts or washers. Each pin goes
-through both flanges. Its head rests on one flange, and its two barbs click in behind the other.
-With **Pin**, step 4 changes:
+**Pin** makes printed pins with clips instead of bolts: you need no bolts, nuts or washers. Each pin
+goes through both flanges. Its head is a flat spring that rests on one flange. On the other side, a
+clip slides in from the flange's outer edge and locks the pin. The spring then pulls the two flanges
+together and holds the clip in place. With **Pin**, step 4 changes:
 
-- **Pin diameter**: 8 to 12 mm. 8 mm is normal. The pin head is 1.5 times as wide.
+- **Pin size**: 8 to 12 mm, across the flange. 8 mm is normal. The pin is a flat bar, three quarters
+  as thick as it is wide. Its head is 12 mm longer than that, along the flange (18 mm for an 8 mm pin).
 - **Pin heads on**: **Arrow side** or **Other side** (normally Other side). This is the side you push
-  the pins in from. Only its holes get a small bevel. Choose the side your thumb can reach; the other
-  side needs room for pliers, to take a pin out.
-- **Number of pins**, **Spacing** and **Suggest** (about one pin every 35 mm) work as for bolts.
+  the pins in from. Only its holes get a small bevel. Choose the side your thumb can reach. On the
+  other side, the clips slide in from the flange's outer edge.
+- **Number of pins**, **Spacing** and **Suggest** (about one pin every 35 mm) work as for bolts. Pins
+  stay at least 20 mm apart (8 mm pins), because of their long heads.
 - The flange is **6 mm** thick by default (7 or 8 mm for pins over 10 mm). The pins are made for that
-  thickness. A thinner or thicker flange gives a warning, because the pins then hold less or may
-  crack.
-- **Hole diameter** and **Fastening** are hidden: the pin sets the holes.
-- **Advanced** also has **Extra pin hole size** (0.1 mm: added to the pin diameter for the holes;
-  less is tighter, more is looser) and **Pin preload** (0.2 mm: how hard each pin pulls the flanges
-  together). Change them only after a fit test (see "Pins: fit test and assembly").
-- **Reset to defaults** keeps Pin and these two values. **Use these settings for all cuts** also
+  thickness. A thicker flange makes longer pins.
+- **Hole diameter** and **Fastening** are hidden: the pin sets the holes. Each hole has the shape of
+  the pin, so a pin fits only one way round.
+- **Advanced** also has **Extra pin hole size** (0.3 mm: added to the pin size for the holes; less is
+  tighter, more is looser). Change it only after a fit test (see "Pins: fit test and assembly").
+- **Reset to defaults** keeps Pin and the Extra pin hole size. **Use these settings for all cuts** also
   copies Pin.
 
 Every cut chooses bolts or pins on its own.
@@ -190,7 +192,7 @@ The panel shows:
 - **Warnings**: what to check, and what to do.
 - **Parts**: size, the face that goes on the print sheet, and the number of bolts or pins.
 - **Pins to print** (only with pins): the fit test of each pin size first, then each cut's pin file
-  with the pins it needs plus 2 spares.
+  with the pins and clips it needs plus 2 spares.
 - **Hardware**: all bolts (with their length), nuts and washers to buy. With pins only, it says
   **Nothing to buy**. Under it, each cut lists its bolts or pins and which parts it joins.
 - **Download part A**, **Download part B**… one STL file each, and **Download all (ZIP)**: all
@@ -220,10 +222,10 @@ Under the panel, the 2D cut view shows the selected cut, seen from the arrow sid
 |---|---|
 | Dark gray band | The mold wall, where the cut goes through it. |
 | Amber area | The flange. |
-| White circles | Bolt or pin holes. |
-| Dashed circles | The washers, or the pin heads. They must lie on the flange. |
+| White circles or boxes | Bolt holes, or pin holes (they have the shape of the pin). |
+| Dashed circles or boxes | The washers, or the pin heads (long boxes along the flange). They must lie on the flange. |
 | Line through the holes | The bolt or pin line. A dashed part has no room for bolts or pins (another cut is too close). |
-| Red bolt or pin | A tool, or your thumb, cannot reach it: the wall is in the way. |
+| Red bolt or pin | A tool, your thumb or a clip cannot reach it: the wall is in the way. |
 | Colored dashed line, "Cut 1 crosses here" | Another cut crosses this one. No bolts or pins near it. |
 | "mold cavity" | The inside of the mold. With **Outside**, the flange never grows into it. With **Inside**, the flange grows from the inner face into the cavity. |
 
@@ -256,14 +258,14 @@ Each warning says what to do. The most common ones:
 | A loose piece of flange was left out | One cut cut off a piece of another cut's flange. | Move the cuts so they cross inside the wall. |
 | Part X: the flange of cut N hangs in the air | That flange has nothing under it when printed. | Turn on supports for this part in PrusaSlicer. |
 | Part X may need a repair in your slicer | Rare problem in the exported file. | Let PrusaSlicer repair it, or move the cut 0.1 mm and generate again. |
-| The flange is too thin for … mm pins | The prongs would bend too far when you press the pins in. | Make the flange thicker, or leave Flange thickness empty. |
-| In this flange the pins hold only about … N each | The flange is far from the thickness the pins are made for. | Leave Flange thickness empty, or use a larger pin diameter if the message says so. |
-| The pin head does not sit on full-thickness flange | Near the mold's edge the flange is thinner, so those pins would be loose. | Make the flange wider, or move the cut away from the edge. |
-| The wall leaves no room to push pin … in | A pin goes in only straight along its axis, from the head side, and needs about 25 mm of free space there. These pins are red in the 2D view. | Choose the other side under Pin heads on if the message says so, move or turn the cut, or use bolts on this cut. |
-| The wall is in the way at pin … | There may be no room for pliers to take that pin out. | Move or turn the cut, or check that pliers can reach it. |
+| The pin head or its clip does not sit on full-thickness flange | Near the mold's edge the flange is thinner, so those pins would be loose. | Make the flange wider, or move the cut away from the edge. |
+| The wall leaves no room to push pin … in | A pin goes in only straight along its axis, from the head side, and needs about 28 mm of free space there (8 mm pins). These pins are red in the 2D view. | Choose the other side under Pin heads on if the message says so, move or turn the cut, or use bolts on this cut. |
+| The wall is in the way of the clip at pin … | The clip may not slide in there from the flange's outer edge. | Move or turn the cut, or check that a clip can go in. |
+| The clips of pins … would run into each other | Where the flange curves round a hollow, the clips of neighboring pins point at each other. | Lower the number of pins so they are further apart, or move the cut. |
 | The pin holes print sideways in parts … | Those parts lie on another cut's face, so their pin holes come out a little tight. | Try one pin in the first of these parts. If it is too tight, open the hole a little, or raise Extra pin hole size. |
-| The pins of cut N take … mm on the print sheet | The pin file is large. | Print the pins in batches if it does not fit. |
+| The pins and clips of cut N take … mm on the print sheet | The pin file is large. | Print them in batches if it does not fit. |
 | The pin file / fit test … may need a repair | Rare problem in the exported file. | Let your slicer repair it, or change the flange thickness by 0.1 mm and generate again. |
+| The … mm pins do not suit a … mm flange | A check of the pin design failed. With the normal settings this does not happen. | Leave Flange thickness empty, or choose another pin size. |
 
 With pins, the bolt messages say pin, for example "Some pins are only … mm apart" or "Too many pins".
 
@@ -280,35 +282,45 @@ With pins, the bolt messages say pin, for example "Some pins are only … mm apa
 
 ## Pins: fit test and assembly
 
-With pins, each cut has a **pin file** with the pins it needs plus 2 spares, and each pin size has a
-**fit test**: two small flange squares with one hole, and one pin. Make the fit test first, and again
-after you change the pin diameter, the flange thickness or a pin setting.
+With pins, each cut has a **pin file** with the pins it needs plus 2 spares, each pin with its clip
+beside it. Each pin size has a **fit test**: two small flange pieces with one hole, one pin and one
+clip. Make the fit test first, and again after you change the pin size, the flange thickness or the
+extra pin hole size. Print the pins and clips as they lie in the file.
 
-**The fit test.** Put the two faces that lay on the print sheet together, with the square that has the
-bevel round its hole on top. Push the pin in from there until it clicks.
+**The fit test.** Put the two faces that lay on the print sheet together, with the piece that has the
+bevel round its hole on top. Both pieces have a rib: it stands for the mold wall. Put the ribs on the
+same side and line up the edges.
+
+1. Push the pin in from the top, with its big bevels towards the ribs. It fits only that way.
+2. Press its head flat with your thumb, fingers under the pieces.
+3. With the other hand, slide the clip in under the lower piece, from the edge away from the ribs:
+   open end first, flat side against the piece, gently, until it stops.
+4. Keep the clip pushed in and let go of the head.
 
 | What happens | What to change (in Advanced, on every cut with pins) |
 |---|---|
-| A firm thumb push, a click, and the squares stay together when you pull hard | Nothing. |
-| The pin does not go in, or a prong cracks | Extra pin hole size 0.2, then 0.3. |
-| It goes in but does not click, or comes back out | Pin preload 0.1, then 0. |
-| It clicks, but the squares can be pulled apart a little | Pin preload 0.3, then 0.4. |
-| It clicks, but the squares wobble sideways | Extra pin hole size 0.0. |
+| The pin goes in with a firm push and does not wobble, and nothing moves or rattles | Nothing. |
+| The pin does not go in | Extra pin hole size 0.4, then 0.5. |
+| The pin wobbles in its hole | Extra pin hole size 0.2, then 0.1. |
+| The clip does not go in while you press the head | Nothing to change: check that its flat side faces the piece, push the pin all the way in, and press its head flat. If it still does not go in, measure the two pieces together: more than 1.2 mm over twice the flange thickness is too thick for the pins. |
+| The pieces rattle after you let go | Nothing to change: press the head again, push the clip in until it stops, and let go. |
 
-Then generate again and make a new fit test. Write down the best values for each printer.
+Then generate again and make a new fit test. Write down the best value for each printer.
 
 **Assembly with pins.**
 
 1. Hold the parts together, lined up as in the 3D view. Pins have no finger-tight stage.
-2. Push each pin through both flanges from the part with the bevelled holes until it clicks. The
-   cut list under Hardware and `report.txt` name that part. Where cuts cross, put in the pins next to
-   the crossing first.
-3. A pin does not click: check that you push it in from the bevelled side, and that the cut faces
-   touch everywhere.
-4. A pin does not go in: open that hole a little with a drill bit of the pin size, turned by hand, or
-   with a round file. Never hammer.
-5. To take a pin out, squeeze its two barbs together with pliers and push it back. Or cut the head off
-   and push the rest out from the head side. Use a spare, or make new pins.
+2. Push each pin through both flanges from the part with the bevelled holes, with its big bevels
+   towards the wall. The cut list under Hardware and `report.txt` name that part. Where cuts cross,
+   put in the pins next to the crossing first.
+3. Press the head flat with your thumb, fingers behind the flange.
+4. With the other hand, slide a clip in from the flange's outer edge: open end first, flat side on
+   the flange, gently, until it stops. Its end sticks out a little past the flange.
+5. Keep the clip pushed in and let go of the head. The spring pulls the flanges together and holds the
+   clip. Check that nothing rattles. If it does, do it again.
+6. A pin does not go in: open that hole a little with a flat file. Never hammer.
+7. To take a pin out, press its head flat, slide the clip out, and pull the pin out. Pins and clips
+   can be used again. If one breaks, use a spare, or make new ones.
 
 ## Assembly with bolts
 

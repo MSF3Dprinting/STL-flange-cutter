@@ -18,8 +18,9 @@ LENGTHWISE = {"plane": {"origin": [0, 0, 120], "normal": [0, 1, 0], "x_axis": [1
               "side": "outside", "bolt": "M4", "count": 8, "fastening": "through_nut", "nut_pocket_half": "B",
               "params": {"thickness": None, "width": None, "wall_gap": 1.0, "edge": 2.0, "hole_clearance": 0.2,
                          "overlap": 0.6, "max_wall_angle": 25, "tool_clearance": 12}}
-# pins with the fit values off their defaults, and bolt values that must not leak into a pin cut
-PINS = dict(LENGTHWISE, bolt="pin", params=dict(LENGTHWISE["params"], pin_diameter=8, pin_hole_clearance=0.3,
+# pins with the fit value off its default, bolt values that must not leak into a pin cut, and the snap pin's
+# old pin_preload (settings saved by a 1.1.0 test build): ignored, never saved again
+PINS = dict(LENGTHWISE, bolt="pin", params=dict(LENGTHWISE["params"], pin_diameter=8, pin_hole_clearance=0.4,
                                                 pin_preload=0.3, hole_diameter=5.0, hole_clearance=1.0))
 ACROSS = {"plane": {"origin": [0, 0, 120], "normal": [0, 0, 1], "x_axis": [1, 0, 0]}, "count": 6, "bolt": "pin"}
 
@@ -60,13 +61,14 @@ def test_ping_and_catalog(client):
     assert cat["bolts"][1]["auto"] == {"thickness": 4.0, "bolt_line": 5.5, "width": 12.0, "hole_diameter": 4.7}
     pin = cat["pin"]
     assert (pin["key"], pin["label"], pin["spares"], pin["suggest_pitch"]) == ("pin", "Pin", 2, 35)
-    assert pin["auto"] == {"thickness": 6.0, "bolt_line": 7.0, "width": 15.0, "hole_diameter": 8.1}
+    assert pin["auto"] == {"thickness": 6.0, "bolt_line": 7.0, "width": 15.0, "hole_diameter": 8.3}
     params = {p["key"]: p for p in cat["params"]}
     d = params["pin_diameter"]
     assert (d["min"], d["max"], d["default"], d["kinds"], d["advanced"]) == (8, 12, 8.0, ["pin"], False)
-    assert params["pin_hole_clearance"]["label"] == "Extra pin hole size"
+    assert (params["pin_hole_clearance"]["label"], params["pin_hole_clearance"]["default"]) == ("Extra pin hole size", 0.3)
+    assert d["label"] == "Pin size" and "pin_preload" not in params
     assert params["hole_clearance"]["kinds"] == ["bolt"] and params["thickness"]["kinds"] == ["bolt", "pin"]
-    assert params["wall_gap"]["pin_label"] == "Gap pin head to wall" and cat["count"]["suggest_pitch"] == 50
+    assert params["wall_gap"]["pin_label"] == "Gap pin to wall" and cat["count"]["suggest_pitch"] == 50
 
 
 def test_upload_reports_the_model(client, sample_bytes):
@@ -144,36 +146,40 @@ def test_pin_flow(client, model_id):
     pv = strict_json(client.post("/api/preview", json={"model_id": model_id, "cuts": [PINS]}).data)["cuts"][0]
     d = pv["derived"]
     assert pv["error"] is None and pv["count"] == 8 and d["kind"] == "pin"
-    assert (d["thickness"], d["bolt_line"], d["width"], d["hole_diameter"], d["washer"]) == (6.0, 7.0, 15.0, 8.3, 12.0)
+    assert (d["thickness"], d["bolt_line"], d["width"], d["hole_diameter"], d["washer"]) == (6.0, 7.0, 15.0, 8.4, 12.0)
+    assert (d["pin"]["head"], d["pin"]["hole"], d["pin"]["clip"]) == ([18.0, 8.0], [8.4, 6.4], [11.2, 12.3, 4.0])
+    assert all(len(b["axis"]) == 2 for b in pv["bolts"])
     gen = client.post("/api/generate", json={"model_id": model_id, "cuts": [PINS]})
     assert gen.status_code == 200, gen.json
     out = strict_json(gen.data)
     assert out["hardware"] == []
     c = out["cuts"][0]
-    assert (c["kind"], c["bolts"], c["nuts"], c["washers"], c["hole_diameter"]) == ("pin", 8, 0, 0, 8.3)
-    assert {"diameter": 8.0, "length": 16.93, "head_side": "B", "push_from": ["B"], "needed": 8, "spares": 2,
-            "count": 10}.items() <= c["pin"].items()
+    assert (c["kind"], c["fastening"], c["bolts"], c["nuts"], c["washers"], c["hole_diameter"]) ==         ("pin", "Pin and clip", 8, 0, 0, 8.4)
+    assert {"diameter": 8.0, "length": 19.76, "hole": [8.4, 6.4], "head_side": "B", "push_from": ["B"], "needed": 8,
+            "spares": 2, "count": 10}.items() <= c["pin"].items()
     assert c["joins"] == [{"parts": ["A", "B"], "bolts": 8}]
     assert [p["pins"] for p in out["parts"]] == [8, 8] and [p["bolts"] for p in out["parts"]] == [0, 0]
     (pins,) = out["pins"]
     assert pins["file"] == "demo_mold_pins_cut_1.stl" and pins["url"].endswith("/pins/1.stl")
-    assert (pins["count"], pins["length"], pins["hole_diameter"], pins["same_as"]) == (10, 16.93, 8.3, None)
+    assert (pins["count"], pins["length"], pins["hole_diameter"], pins["same_as"]) == (10, 19.76, 8.4, None)
+    assert pins["clip"] == [11.2, 12.3, 4.0]
     r = client.get(pins["url"])
     assert r.status_code == 200 and pins["file"] in r.headers["Content-Disposition"]
     tm = reload_stl(r.data)
-    assert tm.is_watertight and len(tm.split(only_watertight=False)) == 10 and abs(tm.bounds[0][2]) < 1e-6
+    assert tm.is_watertight and len(tm.split(only_watertight=False)) == 20 and abs(tm.bounds[0][2]) < 1e-6
     (fit,) = out["fit_tests"]
-    assert fit["cuts"] == [1] and fit["hole_diameter"] == 8.3 and fit["file"] == "demo_mold_fit_test_cut_1.stl"
+    assert fit["cuts"] == [1] and fit["hole_diameter"] == 8.4 and fit["file"] == "demo_mold_fit_test_cut_1.stl"
     tm = reload_stl(client.get(fit["url"]).data)
-    assert tm.is_watertight and len(tm.split(only_watertight=False)) == 3
+    assert tm.is_watertight and len(tm.split(only_watertight=False)) == 4
     z = zipfile.ZipFile(io.BytesIO(client.get(out["zip"]).data))
     assert set(z.namelist()) == {"demo_mold_part_A.stl", "demo_mold_part_B.stl", "demo_mold_pins_cut_1.stl",
                                  "demo_mold_fit_test_cut_1.stl", "report.txt", "settings.json"}
     settings = json.loads(z.read("settings.json"))
     saved = settings["cuts"][0]
-    assert saved["bolt"] == "pin" and saved["params"]["pin_diameter"] == 8.0 and saved["params"]["pin_preload"] == 0.3
+    assert saved["bolt"] == "pin" and saved["params"]["pin_diameter"] == 8.0 and "pin_preload" not in saved["params"]
+    assert saved["params"]["pin_hole_clearance"] == 0.4
     again = client.post("/api/preview", json={"model_id": model_id, "cuts": settings["cuts"]}).json["cuts"][0]
-    assert again["derived"]["kind"] == "pin" and again["derived"]["hole_diameter"] == 8.3
+    assert again["derived"]["kind"] == "pin" and again["derived"]["hole_diameter"] == 8.4
     report = z.read("report.txt").decode("utf-8")
     assert "demo_mold_pins_cut_1.stl" in report and "pushed in from part B" in report and "The fit test" in report
     r = client.get(f"/api/result/{out['result_id']}/fit/2.stl")

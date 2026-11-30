@@ -373,23 +373,31 @@ def section(model: Model, cut: Cut) -> Section:
 def _tool_heights(cut: Cut) -> tuple[float, float]:
     """How far beyond the side-A and the side-B flange face the tool space reaches (mm). Bolts: the tool
     clearance on both. Pins go in only along their axis and only from the head side: the whole pin must stand
-    in line there and a thumb push it (PinSpec.insert_room); the barb side needs pliers to take it out."""
+    in line there and a thumb push it (PinSpec.insert_room); on the other side the pin's end stands out and the
+    clip slides in from the flange's outer edge, held by fingers: the tool clearance, and never less than the
+    pin's end needs (PinSpec.far_room)."""
     d, h = cut.d, cut.d.tool_clearance
     if d.pin is None:
         return h, h
-    room = max(h, d.pin.insert_room)
-    return (room, h) if cut.pocket_half == "A" else (h, room)
+    room, far = _pin_heights(cut)
+    return (room, far) if cut.pocket_half == "A" else (far, room)
+
+
+def _pin_heights(cut: Cut) -> tuple[float, float]:
+    """A pin cut's tool heights: (head side, far side)."""
+    h = cut.d.tool_clearance
+    return max(h, cut.d.pin.insert_room), max(h, cut.d.pin.far_room)
 
 
 def _add_shadows(model: Model, sec: Section, cut: Cut) -> None:
     """The shadows this cut's tool test needs, made once per face and height. A pin cut also gets both faces
-    over the tool clearance and over its insert room, so pin_no_room can tell whether the other head side
+    over the far side's height and over its insert room, so pin_no_room can tell whether the other head side
     would have room."""
     h_a, h_b = _tool_heights(cut)
     want = {(1, h_a), (-1, h_b)}
     if cut.d.pin is not None:
-        h, room = cut.d.tool_clearance, max(h_a, h_b)
-        want |= {(1, h), (-1, h), (1, room), (-1, room)}
+        room, far = _pin_heights(cut)
+        want |= {(1, far), (-1, far), (1, room), (-1, room)}
     for half, height in want - sec.shadows.keys():
         sec.shadows[(half, height)] = _shadow(model, sec.plane, cut.d.thickness, half, height)
     if (h_a, h_b) not in sec.tool_space:
@@ -573,6 +581,7 @@ class Layout:
     empty: int                   # stretches too short for any bolt
     culprits: set                # other cuts that kept bolts away from stretches of this cut
     warnings: list[dict] = field(default_factory=list)
+    axes: np.ndarray = field(default_factory=lambda: np.zeros((0, 2)))   # pins: across the flange, outward
 
     @property
     def uniform(self) -> bool:
@@ -798,21 +807,32 @@ def _flange_outline(sec: Section, d: Derived, W: float) -> tuple:
     return _snap(unary_union([layers[0][2], layers[2][2]])), layers
 
 
-def _clear_of_others(cut: Cut, plane: Plane, line: LineString, others: list[Cut]) -> tuple:
+def _clear_of_others(cut: Cut, plane: Plane, line: LineString, others: list[Cut],
+                     chain: LineString | None = None) -> tuple:
     """Sample a bolt (or pin) line and keep the points where a bolt clears every other cut.
 
     A bolt's hardware and tools reach R = T + max(height of that side's tool space, protrusion) along its own
     normal (the side that faces the other plane; pins need their insert room on the head side) and
-    r = washer (pin head)/2 + 0.5
+    r = washer/2 + 0.5
     sideways. At a sample p, the closest that reaches to another plane j is
     max(0, |dist(p, P_j)| - R |cos|) - r sin  (cos, sin of the angle between the planes); it must
     stay beyond flange j (T_j) and the bolt ends, nuts and heads sticking out of it (protrusion_j).
+    A pin reaches sideways as far as its box on that side reaches towards plane j: the head (18 x 8 mm for an
+    8 mm pin) on the head side, the clip's path out past the flange edge on the other side. The boxes turn with
+    the flange: across it is the way from `chain` (the wall) to the sample.
     """
     s = np.linspace(0.0, line.length, max(2, math.ceil(line.length / SAMPLE) + 1))
-    p = plane.world(_sample(line, s))
+    xy = _sample(line, s)
+    p = plane.world(xy)
     d = cut.d
     h_a, h_b = _tool_heights(cut)
     reach_a, reach_b = d.thickness + max(h_a, d.protrusion), d.thickness + max(h_b, d.protrusion)
+    boxes = None
+    if d.pin is not None and chain is not None:
+        ux = _axes_from(chain, xy)
+        uy = np.c_[-ux[:, 1], ux[:, 0]]
+        head, clip = d.pin.head_box(0.5), d.pin.clip_box(0.5)
+        boxes = (head, clip) if cut.pocket_half == "A" else (clip, head)
     ok, culprits = np.ones(len(s), bool), set()
     for o in others:
         c = float(plane.normal @ o.plane.normal)
@@ -821,12 +841,68 @@ def _clear_of_others(cut: Cut, plane: Plane, line: LineString, others: list[Cut]
         signed = (p - o.plane.origin) @ o.plane.normal
         # moving along +n_i changes the distance to plane j by c per mm: side A heads for plane j where
         # sign(distance) * c < 0
-        reach = np.where(np.sign(signed) * c < 0, reach_a, reach_b)
-        bad = np.maximum(0.0, np.abs(signed) - reach * cos) - d.envelope_r * sin < o.d.thickness + o.d.protrusion + 0.5
+        toward_a = np.sign(signed) * c < 0
+        if boxes is not None and sin > 1e-9:
+            # each side on its own: its hardware reaches along the normal only if that side heads for plane j,
+            # and sideways as far as its box reaches towards plane j; the nearer of the two sides counts
+            nj = (plane.R @ o.plane.normal)[:2] / sin             # plane j's normal, in this plane, unit
+            to_j = -np.sign(signed)[:, None] * nj[None, :]        # the way in this plane towards plane j
+            a, b = (ux * to_j).sum(axis=1), (uy * to_j).sum(axis=1)
+
+            def support(box):                                     # how far the box reaches along to_j
+                x0, x1, y0, y1 = box
+                return np.maximum(x0 * a, x1 * a) + np.maximum(y0 * b, y1 * b)
+
+            near_a = np.maximum(0.0, np.abs(signed) - np.where(toward_a, reach_a * cos, 0.0)) - support(boxes[0]) * sin
+            near_b = np.maximum(0.0, np.abs(signed) - np.where(toward_a, 0.0, reach_b * cos)) - support(boxes[1]) * sin
+            near = np.minimum(near_a, near_b)
+        else:
+            reach = np.where(toward_a, reach_a, reach_b)
+            near = np.maximum(0.0, np.abs(signed) - reach * cos) - d.envelope_r * sin
+        bad = near < o.d.thickness + o.d.protrusion + 0.5
         if bad.any():
             culprits.add(o.index)
             ok &= ~bad
     return s, ok, culprits
+
+
+def _axes_from(chain: LineString, xy: np.ndarray) -> np.ndarray:
+    """Unit vectors from the nearest point of `chain` to each point: across the flange, outward."""
+    pts = shapely.points(xy)
+    near = shapely.get_coordinates(shapely.line_interpolate_point(chain, shapely.line_locate_point(chain, pts)))
+    v = np.asarray(xy, float) - near
+    n = np.linalg.norm(v, axis=1)
+    out = np.tile([1.0, 0.0], (len(v), 1))
+    good = n > 1e-9
+    out[good] = v[good] / n[good, None]
+    return out
+
+
+def _pin_axes(sec: Section, pts: np.ndarray, c: float) -> np.ndarray:
+    """Across the flange, outward, at each pin: from the nearest point of the flange chain the pin line was
+    offset from (the chain about c away; a chain of another wall may be nearer)."""
+    out, err = np.tile([1.0, 0.0], (len(pts), 1)), np.full(len(pts), np.inf)
+    if not len(pts):
+        return out
+    for ch in sec.f_chains:
+        pts_ = shapely.points(pts)
+        near = shapely.get_coordinates(shapely.line_interpolate_point(ch, shapely.line_locate_point(ch, pts_)))
+        v = pts - near
+        n = np.linalg.norm(v, axis=1)
+        e = np.abs(n - c)
+        better = (e < err) & (n > 1e-9)
+        out[better] = v[better] / n[better, None]
+        err[better] = e[better]
+    return out
+
+
+def _boxes(pts: np.ndarray, axes: np.ndarray, box: tuple) -> np.ndarray:
+    """Pin boxes (x0, x1, y0, y1 in the pin frame) as shapely polygons in plane coordinates."""
+    x0, x1, y0, y1 = box
+    corners = np.array([(x0, y0), (x1, y0), (x1, y1), (x0, y1)], float)
+    uy = np.c_[-axes[:, 1], axes[:, 0]]
+    ring = (pts[:, None, :] + corners[None, :, :1] * axes[:, None, :] + corners[None, :, 1:] * uy[:, None, :])
+    return shapely.polygons(ring)
 
 
 def _runs(s: np.ndarray, ok: np.ndarray, closed: bool) -> list[tuple[float, float, bool, bool]]:
@@ -844,7 +920,7 @@ def _bolt_lines(cut: Cut, sec: Section, c: float, others: list[Cut]) -> tuple[li
     Stretches are (line, closed, margin at start, margin at end). An open chain end keeps the POC
     end margin; a stretch end made by another cut needs none (the clearance test holds the washer).
     """
-    end = c + cut.d.footprint / 2 + cut.d.end_margin
+    end = c + cut.d.along + cut.d.end_margin
     lines, out, culprits = [], [], set()
     for ch, sgn in zip(sec.f_chains, sec.f_signs):
         line = ch.offset_curve(sgn * c, quad_segs=16, join_style="round")
@@ -854,7 +930,7 @@ def _bolt_lines(cut: Cut, sec: Section, c: float, others: list[Cut]) -> tuple[li
             line = max(line.geoms, key=lambda g: g.length)
         closed = ch.is_closed
         lines.append(line)
-        s, ok, who = _clear_of_others(cut, sec.plane, line, others)
+        s, ok, who = _clear_of_others(cut, sec.plane, line, others, ch)
         culprits |= who
         if ok.all():
             out.append((line, closed, end, end))
@@ -927,14 +1003,25 @@ def _cut_names(indices) -> str:
     return ", ".join(f"cut {i + 1}" for i in sorted(indices))
 
 
-def _blocked(sec: Section, cut: Cut, pts: np.ndarray) -> tuple[list[int], float]:
+def _blocked(sec: Section, cut: Cut, pts: np.ndarray, axes: np.ndarray | None = None) -> tuple[list[int], float]:
     """Bolts or pins whose tool space beyond a flange face hits the mold (POC rule 8), and the mold area
-    inside their tool discs in all (mm2).
+    inside their tool discs (pins: boxes) in all (mm2).
 
     Same cylinder as the POC, tested against the mold just beyond the flange faces instead of
     the finished halves: flange, holes and pockets never reach past |z| = T + 1, so the 3D solid
-    needs to be built only once, after the bolt line has found its place.
+    needs to be built only once, after the bolt line has found its place. A pin's head box is tested on the
+    head side over the insert room, the clip's path on the other side over the tool clearance (each face on
+    its own: decision 69).
     """
+    if cut.d.pin is not None:
+        if not len(pts):
+            return [], 0.0
+        head = 1 if cut.pocket_half == "A" else -1
+        room, far = _pin_heights(cut)
+        over_h = _over_boxes(sec, pts, axes, cut.d.pin.head_box(0.5), head, room)
+        over_c = _over_boxes(sec, pts, axes, cut.d.pin.clip_box(0.5), -head, far)
+        bad = (over_h > BLOCK_AREA) | (over_c > BLOCK_AREA)
+        return [int(i) for i in np.flatnonzero(bad)], float((over_h + over_c)[bad].sum())
     g = sec.tool_space.get(_tool_heights(cut))
     if g is None or g.is_empty or len(pts) == 0:
         return [], 0.0
@@ -943,12 +1030,12 @@ def _blocked(sec: Section, cut: Cut, pts: np.ndarray) -> tuple[list[int], float]
     return [int(i) for i in np.flatnonzero(bad)], float(over[bad].sum())
 
 
-def _over(sec: Section, pts: np.ndarray, r: float, half: int, height: float) -> np.ndarray:
-    """Area of each tool disc inside the shadow of one flange face over one height (zeros without one)."""
+def _over_boxes(sec: Section, pts: np.ndarray, axes: np.ndarray, box: tuple, half: int, height: float) -> np.ndarray:
+    """Area of each pin box inside the shadow of one flange face over one height (zeros without one)."""
     g = sec.shadows.get((half, height))
     if g is None or g.is_empty or len(pts) == 0:
         return np.zeros(len(pts))
-    return shapely.area(shapely.intersection(shapely.buffer(shapely.points(pts), r, quad_segs=16), g))
+    return shapely.area(shapely.intersection(_boxes(pts, axes, box), g))
 
 
 def layout(cut: Cut, sec: Section, others: list[Cut]) -> Layout:
@@ -967,13 +1054,15 @@ def layout(cut: Cut, sec: Section, others: list[Cut]) -> Layout:
             if k == 0:
                 raise
             break                    # a moved bolt line got too short for the count: keep the best so far
-        blocked, over = _blocked(sec, cut, pts)
+        axes = _pin_axes(sec, pts, c) if d.pin is not None else np.zeros((len(pts), 2))
+        blocked, over = _blocked(sec, cut, pts, axes)
         rank = (len(blocked), round(over, 1)) if d.pin is not None else (len(blocked),)
         if best is None or rank < best_rank:
-            best, best_rank = (k, c, d.flange_width(c), blocked, pts, suggested, lines, pieces, empty, culprits), rank
+            best, best_rank = (k, c, d.flange_width(c), blocked, pts, suggested, lines, pieces, empty, culprits,
+                               axes), rank
         if not blocked:
             break
-    k, c, W, blocked, pts, suggested, lines, pieces, empty, culprits = best
+    k, c, W, blocked, pts, suggested, lines, pieces, empty, culprits, axes = best
     key = (d.thickness, round(W, 6))
     if key not in sec.outlines:
         if len(sec.outlines) > 8:
@@ -981,7 +1070,7 @@ def layout(cut: Cut, sec: Section, others: list[Cut]) -> Layout:
         sec.outlines[key] = _flange_outline(sec, d, W)
     lay = Layout(*sec.outlines[key], pts, c, W, float(k), blocked, suggested, lines, pieces,
                  empty, culprits, [dict(w, message=f"{cut.label}: {w['message'][0].lower()}{w['message'][1:]}")
-                                   for w in d.warnings])
+                                   for w in d.warnings], axes=axes)
     _check_layout(cut, sec, lay)
     return lay
 
@@ -1025,19 +1114,33 @@ def _check_layout(cut: Cut, sec: Section, lay: Layout) -> None:
         dist = np.linalg.norm(lay.pts[:, None] - lay.pts[None], axis=2) + np.eye(n) * 1e9
         if dist.min() < d.min_spacing - 1e-6:
             action = ("Lower the bolt count or use a smaller bolt." if not pin else
-                      "Lower the number of pins, or choose a smaller pin diameter." if d.pin.d > 8 else
+                      "Lower the number of pins, or choose a smaller pin size." if d.pin.d > 8 else
                       "Lower the number of pins.")
             w.append(warning("bolts_close", f"{label}: some {noun}s are only {dist.min():.1f} mm apart.", action))
-    discs = shapely.buffer(shapely.points(lay.pts), d.footprint / 2, quad_segs=8)
     if pin:
-        # the head disc (1.5 d) holds the barb disc and the hole: the full 2T stack must lie under both (decision 63)
-        bad = shapely.intersects(discs, sec.area) | ~shapely.contains(lay.stack.buffer(0.05), discs)
+        # the head's feet and the clip's rails bear on the flange: the full 2T stack must lie under both (decision 63)
+        stack = lay.stack.buffer(0.05)
+        bad = np.zeros(n, bool)
+        for box in (d.pin.head_box(), d.pin.seat_box()):
+            g = _boxes(lay.pts, lay.axes, box)
+            bad |= shapely.intersects(g, sec.area) | ~shapely.contains(stack, g)
         if bad.any():
-            w.append(warning("pin_fit", f"{label}: the pin head does not sit on full-thickness flange at pin "
-                                        f"{_numbers(np.flatnonzero(bad))}.",
+            w.append(warning("pin_fit", f"{label}: the pin head or its clip does not sit on full-thickness flange "
+                                        f"at pin {_numbers(np.flatnonzero(bad))}.",
                              "Those pins would be loose. Make the flange wider, or move the cut away from the "
                              "mold's edge."))
+        if n > 1:   # where the flange curves round a hollow, the clips' paths of neighbouring pins converge (review)
+            paths = _boxes(lay.pts, lay.axes, d.pin.clip_box())
+            i, j = shapely.STRtree(paths).query(paths, predicate="intersects")
+            pair = i < j
+            close = sorted({int(k) for a, b in zip(i[pair], j[pair])
+                            if shapely.area(shapely.intersection(paths[a], paths[b])) > 0.01 for k in (a, b)})
+            if close:
+                w.append(warning("pin_clips_close", f"{label}: the clips of pins {_numbers(close)} would run into "
+                                                    "each other where the flange curves.",
+                                 "Lower the number of pins so they are further apart, or move the cut."))
         return
+    discs = shapely.buffer(shapely.points(lay.pts), d.footprint / 2, quad_segs=8)
     both = (lay.flange if lay.uniform else lay.faces[0].intersection(lay.faces[1])).buffer(0.05)  # a washer each side
     bad = shapely.intersects(discs, sec.area) | ~shapely.contains(both, discs)
     if bad.any():
@@ -1048,17 +1151,19 @@ def _check_layout(cut: Cut, sec: Section, lay: Layout) -> None:
 
 def _pin_room(cut: Cut, sec: Section, lay: Layout) -> None:
     """Blocked pins by cause: no room to push them in from the head side (pin_no_room; the action names the
-    other head side only when that side leaves room for every pin of the cut, and this side room for pliers),
-    or no room for pliers past the barb side (bolts_blocked). Only warnings: the user decides (decision 69)."""
+    other head side only when that side leaves room for every pin of the cut, and this side room for the
+    clips), or no room to slide the clip in on the other side (bolts_blocked). Only warnings: the user decides
+    (decision 69)."""
     d, w, label = cut.d, lay.warnings, cut.label
     head = 1 if cut.pocket_half == "A" else -1
-    room, h, r = max(_tool_heights(cut)), d.tool_clearance, d.envelope_r
-    no_room = _over(sec, lay.pts, r, head, room) > BLOCK_AREA
+    room, h = _pin_heights(cut)
+    hb, cb = d.pin.head_box(0.5), d.pin.clip_box(0.5)
+    no_room = _over_boxes(sec, lay.pts, lay.axes, hb, head, room) > BLOCK_AREA
     if no_room.any():
         idx = np.flatnonzero(no_room)
         # checked for every pin, not only the blocked ones: a switch must not just move the problem
-        swap = bool((_over(sec, lay.pts, r, -head, room) <= BLOCK_AREA).all()
-                    and (_over(sec, lay.pts, r, head, h) <= BLOCK_AREA).all())
+        swap = bool((_over_boxes(sec, lay.pts, lay.axes, hb, -head, room) <= BLOCK_AREA).all()
+                    and (_over_boxes(sec, lay.pts, lay.axes, cb, head, h) <= BLOCK_AREA).all())
         side = "the arrow side" if head > 0 else "the other side"
         action = (f"Choose Pin heads on: {'Other side' if head > 0 else 'Arrow side'}, or move the cut."
                   if swap else "Move or rotate the cut, or use bolts on this cut.")
@@ -1066,9 +1171,9 @@ def _pin_room(cut: Cut, sec: Section, lay: Layout) -> None:
                                         f"{side}. A pin needs about {room:.0f} mm of free space there.", action))
     rest = [i for i in lay.blocked if not no_room[i]]
     if rest:
-        w.append(warning("bolts_blocked", f"{label}: the wall is in the way at pin {_numbers(rest)}. There may be "
-                                          "no room to take it out.",
-                         "Move or rotate the cut, lower the tool clearance, or check that pliers can reach these "
+        w.append(warning("bolts_blocked", f"{label}: the wall is in the way of the clip at pin {_numbers(rest)}. "
+                                          "There may be no room to slide it in from the flange's outer edge.",
+                         "Move or rotate the cut, lower the tool clearance, or check that a clip can go in at these "
                          "pins."))
 
 
@@ -1207,6 +1312,7 @@ def cut_json(cut: Cut, sec: Section | None, lay: Layout | None, error: str | Non
     return {"frame": sec.plane.as_json(), "error": None,
             "section": _polys(sec.area), "flange": _polys(lay.flange),
             "bolts": [{"xy": p.round(3).tolist(), "xyz": q.round(3).tolist(), "blocked": i in lay.blocked}
+                      | ({"axis": lay.axes[i].round(5).tolist()} if cut.d.pin is not None else {})
                       for i, (p, q) in enumerate(zip(lay.pts, xyz))],
             "bolt_line": [np.round(np.asarray(g.coords), 3).tolist() for g in lay.lines],
             "free": [np.round(np.asarray(p[0].coords), 3).tolist() for p in lay.pieces],
@@ -1252,8 +1358,8 @@ class Part:
 
 @dataclass
 class PinPlate:
-    """One cut's printed pins (needed + spares), each lying on a flat side, in print position. Never a Part:
-    no letter, no explode, no small_part check; the one multi-body STL (decision 65)."""
+    """One cut's printed pins and clips (needed + spares), each pin with its clip beside it, in print position.
+    Never a Part: no letter, no explode, no small_part check; the one multi-body STL (decision 65)."""
 
     cut: int                     # cut index, 0-based
     spec: pins.PinSpec
@@ -1275,7 +1381,7 @@ class PinPlate:
 
 @dataclass
 class FitTest:
-    """Two flange squares with one pin hole, and one pin: print it before the mold."""
+    """Two flange pieces with one pin hole, one pin and one clip: print it before the mold."""
 
     cuts: list[int]              # 0-based indices of the cuts whose pins it tests
     spec: pins.PinSpec
@@ -1346,9 +1452,10 @@ def _fastening_cutters(cut: Cut, lay: Layout) -> Manifold | None:
     if not len(lay.pts):
         return None
     d, T = cut.d, cut.d.thickness
-    if d.pin is not None:
+    if d.pin is not None:      # keyed holes, turned so the pin's big bevels face the wall (decision 74)
         one = pins.hole_cutter(d.pin, T, 1 if cut.pocket_half == "A" else -1)
-        return Manifold.batch_boolean([one.translate((x, y, 0.0)) for x, y in lay.pts], OpType.Add)
+        return Manifold.batch_boolean([one.transform(np.array([[ux, -uy, 0, x], [uy, ux, 0, y], [0, 0, 1, 0]], float))
+                                       for (x, y), (ux, uy) in zip(lay.pts, lay.axes)], OpType.Add)
     tools = [Manifold.cylinder(2 * T + 2, d.hole_d / 2, -1, 48, True).translate((x, y, 0.0)) for x, y in lay.pts]
     if d.fastening.nut_pocket:
         # pocket from the outer face of the chosen side's flange, 1 mm past it for a clean cut;
@@ -1510,7 +1617,7 @@ def _pin_prints(cuts: list[Cut], lays: list, warnings: list) -> tuple[list[PinPl
         plates.append(plate)
         x0, y0, _, x1, y1, _ = plate.solid.bounding_box()
         if max(x1 - x0, y1 - y0) > pins.PLATE_MAX + 0.01:
-            warnings.append(warning("pin_plate_large", f"The pins of cut {c.index + 1} take {x1 - x0:.0f} × "
+            warnings.append(warning("pin_plate_large", f"The pins and clips of cut {c.index + 1} take {x1 - x0:.0f} × "
                                                        f"{y1 - y0:.0f} mm on the print sheet.",
                                     "If that is too big for your printer, print them in batches."))
         if not (pins.pin_ok(c.d.pin) and _prints_ok(plate.stl())):
@@ -1550,8 +1657,8 @@ def _sideways(parts: list[Part], cuts: list[Cut], secs: list, joins: list, warni
                                                           f"part{'s' if len(side) > 1 else ''} {names}, so they may "
                                                           "come out a little tight.",
                                     "Try one pin in the first of these parts you print. If it is too tight, open "
-                                    "the hole a little (a drill bit of the pin size turned by hand, or a round "
-                                    "file), or raise Extra pin hole size in Advanced and generate again."))
+                                    "the hole a little with a flat file, or raise Extra pin hole size in Advanced "
+                                    "and generate again."))
 
 
 def _cut_faces(parts: list[Part], secs: list[Section]) -> list[dict]:
@@ -1670,11 +1777,12 @@ def cut_report(c: Cut, lay: Layout, joins: list[tuple[str, str, int]]) -> dict:
     common = {"flange_thickness": round(d.thickness, 2), "flange_width": round(lay.W, 2),
               "bolt_line": round(lay.c, 2), "bolt_line_moved": lay.moved, "hole_diameter": round(d.hole_d, 2)}
     if d.pin is not None:
-        return {"cut": c.index + 1, "side": c.side, "bolt": PIN_KEY, "fastening": "Snap pin", "bolts": n,
+        return {"cut": c.index + 1, "side": c.side, "bolt": PIN_KEY, "fastening": "Pin and clip", "bolts": n,
                 "bolt_spec": None, "nuts": 0, "washers": 0, "nut_pockets_on": None, **common, "pocket": None,
                 "joins": [{"parts": [a, b], "bolts": k} for a, b, k in joins], "kind": "pin",
-                "pin": {"diameter": d.pin.d, "length": d.pin.length, "grip": round(d.grip, 2),
-                        "head_side": c.pocket_half, "push_from": _push_from(c, joins), "needed": n,
+                "pin": {"diameter": d.pin.d, "length": round(d.pin.length, 2), "grip": round(d.grip, 2),
+                        "hole": [d.pin.hole_d, d.pin.hole_w], "head_side": c.pocket_half,
+                        "push_from": _push_from(c, joins), "needed": n,
                         "spares": PIN_SPARES if n else 0, "count": n + PIN_SPARES if n else 0}}
     return {"cut": c.index + 1, "side": c.side, "bolt": d.bolt.name, "fastening": d.fastening.label,
             "bolts": n, "bolt_spec": _bolt_spec(c), "nuts": n, "washers": n * d.fastening.washers_per_bolt,
@@ -1702,15 +1810,17 @@ def pin_report(plate: PinPlate, c: Cut, joins: list[tuple[str, str, int]], first
     spec = plate.spec
     same = first.setdefault(spec.shape, plate.cut + 1)
     return {"cut": plate.cut + 1, "count": plate.count, "needed": plate.needed, "spares": plate.spares,
-            "diameter": spec.d, "length": spec.length, "flange_thickness": round(c.d.thickness, 2),
-            "grip": round(spec.grip, 2), "hole_diameter": round(spec.hole_d, 2), "head_side": plate.head_side,
+            "diameter": spec.d, "length": round(spec.length, 2), "flange_thickness": round(c.d.thickness, 2),
+            "grip": round(spec.grip, 2), "hole_diameter": round(spec.hole_d, 2), "hole": [spec.hole_d, spec.hole_w],
+            "clip": [round(spec.clip_len, 2), round(spec.clip_wid, 2), pins.CLIP_H], "head_side": plate.head_side,
             "push_from": _push_from(c, joins), "same_as": None if same == plate.cut + 1 else same,
             "size": _size(plate.solid), "triangles": int(plate.solid.num_tri())}
 
 
 def fit_report(ft: FitTest) -> dict:
     return {"cuts": [i + 1 for i in ft.cuts], "diameter": ft.spec.d, "flange_thickness": round(ft.thickness, 2),
-            "hole_diameter": round(ft.spec.hole_d, 2), "size": _size(ft.solid), "triangles": int(ft.solid.num_tri())}
+            "hole_diameter": round(ft.spec.hole_d, 2), "hole": [ft.spec.hole_d, ft.spec.hole_w],
+            "size": _size(ft.solid), "triangles": int(ft.solid.num_tri())}
 
 
 def _pin_reports(result: Result) -> list[dict]:
@@ -1763,12 +1873,13 @@ def report_text(result: Result, model_name: str, sha256: str, version: str, file
             side = "the arrow side" if c.pocket_half == "A" else "the other side"
             where = f"pushed in from {_parts_phrase(pin['push_from'])}" if pin["push_from"] else f"heads on {side}"
             bevel = _parts_phrase(pin["push_from"]) if pin["push_from"] else side
-            lines += [f"Cut {r['cut']}: {_many(r['bolts'], 'printed snap pin')}, {pin['diameter']:g} mm, "
+            lines += [f"Cut {r['cut']}: {_many(r['bolts'], 'printed pin')} with clips, {pin['diameter']:g} mm, "
                       f"{pin['length']:.1f} mm long, {where} (flange on the {c.side})",
                       f"  joins: " + (", ".join(f"{j['parts'][0]}-{j['parts'][1]} ({_many(j['bolts'], 'pin')})"
                                                 for j in r["joins"]) or "nothing"),
                       f"  flange {r['flange_thickness']} mm thick per part, {r['flange_width']} mm wide; "
-                      f"pin line {r['bolt_line']} mm from the wall; holes {r['hole_diameter']} mm, bevelled on {bevel}",
+                      f"pin line {r['bolt_line']} mm from the wall; holes {pin['hole'][0]:g} x {pin['hole'][1]:g} mm, "
+                      f"keyed, bevelled on {bevel}",
                       f"  plane origin {np.round(c.plane.origin, 2).tolist()}, normal {np.round(c.plane.normal, 4).tolist()}"]
             continue
         lines += [f"Cut {r['cut']}: {r['bolts']} x {r['bolt_spec']} bolts, {r['nuts']} nuts, {r['washers']} washers "
@@ -1795,29 +1906,37 @@ def report_text(result: Result, model_name: str, sha256: str, version: str, file
         for ft in result.fit_tests:
             n = ft.cuts[0] + 1
             lines.append(f"  Fit test for {_cuts_phrase([i + 1 for i in ft.cuts])}: {fit_files.get(n, '')}  "
-                         "print it first: two flange squares and one pin")
+                         "print it first: two flange pieces, one pin and one clip")
         reports = _pin_reports(result)
         for r in reports:
             if r["same_as"]:
-                what = f"{r['count']} pins ({r['needed']} + {r['spares']} spares), the same pins as cut {r['same_as']}"
+                what = (f"{r['count']} pins and {r['count']} clips ({r['needed']} + {r['spares']} spares), the same as "
+                        f"cut {r['same_as']}")
             else:
-                what = (f"{r['count']} pins ({r['needed']} + {r['spares']} spares), {r['diameter']:g} mm, "
-                        f"{r['length']:.1f} mm long, for 2 x {r['flange_thickness']} mm of flange")
+                what = (f"{r['count']} pins and {r['count']} clips ({r['needed']} + {r['spares']} spares), "
+                        f"{r['diameter']:g} mm, {r['length']:.1f} mm long, for 2 x {r['flange_thickness']} mm of flange")
             lines.append(f"  Cut {r['cut']}: {pin_files.get(r['cut'], '')}  {what}")
         if len({p.spec.shape for p in result.pins}) > 1:
-            lines.append("  Keep each cut's pins apart: they differ in length.")
-        lines += ["  The fit test: put the two faces that lay on the print sheet together, the square with the bevel",
-                  "  round its hole on top. Push the pin in from there until it clicks.",
-                  "    Good: a firm thumb push, a click, and the squares stay together when you pull hard.",
-                  "    Does not go in, or a prong cracks: Extra pin hole size 0.2, then 0.3.",
-                  "    Goes in but does not click, or comes back out: Pin preload 0.1, then 0.",
-                  "    Clicks, but the squares can be pulled apart a little: Pin preload 0.3, then 0.4.",
-                  "    Clicks, but the squares wobble sideways: Extra pin hole size 0.0.",
+            lines.append("  Keep each cut's pins and clips apart: they differ in size.")
+        lines += ["  The fit test: put the two faces that lay on the print sheet together, the piece with the bevelled",
+                  "  hole on top, the ribs on the same side (they stand for the wall), edges lined up.",
+                  "  Push the pin in from the top, its big bevels towards the ribs (it fits only that way). Press",
+                  "  the head flat with your thumb, fingers under the pieces. With the other hand, slide the clip",
+                  "  in under the lower piece from the edge away from the ribs: open end first, flat side against",
+                  "  the piece, gently, until it stops. Keep it pushed in and let go of the head.",
+                  "    Good: the pin goes in with a firm push and does not wobble, and nothing moves or rattles.",
+                  "    The pin does not go in: Extra pin hole size 0.4, then 0.5.",
+                  "    The pin wobbles in its hole: Extra pin hole size 0.2, then 0.1.",
+                  "    The clip does not go in: check that its flat side faces the piece, push the pin all the way",
+                  "    in and press its head flat. If it still does not go in, measure the two pieces together:",
+                  "    more than 1.2 mm over twice the flange thickness is too thick for the pins.",
                   "    Set the new value on every cut with pins, generate again and make a new fit test.",
                   "  Assembly: hold the parts together, lined up. Push each pin in from the part with the bevelled",
-                  "  holes (see each cut above) until it clicks.",
-                  "  To take a pin out: squeeze the two barbs together with pliers and push it back, or cut the head",
-                  "  off and push the rest out. Use a spare, or make new pins."]
+                  "  holes (see each cut above), its big bevels towards the wall. Press the head flat with your",
+                  "  thumb, fingers behind the flange. Slide a clip in from the flange's outer edge: open end",
+                  "  first, flat side on the flange, gently, until it stops. Keep it pushed in and let go of the",
+                  "  head. Check that nothing rattles; if it does, do it again.",
+                  "  To take a pin out: press its head flat, slide the clip out, and pull the pin out."]
     lines += ["", "Hardware (all cuts):"] + [f"  {h['qty']} x {h['item'].lower()} {h['spec']}"
                                               for h in hardware(result.cuts, result.lays)]
     if result.pins and not hardware(result.cuts, result.lays):

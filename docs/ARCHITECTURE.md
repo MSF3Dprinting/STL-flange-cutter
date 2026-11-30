@@ -18,7 +18,7 @@ flowchart LR
     S --> IO[geometry/mesh_io.py<br/>load, repair, surface labels,<br/>STL clean-up, ZIP]
     S --> CU[geometry/cutter.py<br/>sections, flanges, bolts, pins, 3D build]
     CU --> B[geometry/bolts.py<br/>ISO data, parameters, rules]
-    CU --> PI[geometry/pins.py<br/>snap pin, pin file, fit test]
+    CU --> PI[geometry/pins.py<br/>pin and clip, pin file, fit test]
     SE -. "settings.json, logs, lock file" .-> D[("%LOCALAPPDATA%\FlangeCutter")]
 ```
 
@@ -50,7 +50,7 @@ app). `FLANGECUTTER_HOME` overrides the folder (tests use it).
 | `flangecutter/geometry/bolts.py` | All ISO data, the fastening registry, parameter metadata (labels, units, ranges, help), derived defaults, the bolt length rule. |
 | `flangecutter/geometry/mesh_io.py` | Load, repair, check; label every face at load (outer side, inner side, rim or OTHER: `shell_surfaces`); STL output with sliver clean-up (`stl_bytes`); ZIP output. |
 | `flangecutter/geometry/cutter.py` | Plane frames, sections, flange outlines, bolt and pin placement, all checks, 3D build, parts, pin files, reports. |
-| `flangecutter/geometry/pins.py` | The printed snap pin (decisions 57-62): sizes from the diameter and the grip (`PinSpec`), the slot rule and the beam mechanics (cached), the pin solid, the pin file (pins lying flat), the hole cutter with its bevels, the fit test. |
+| `flangecutter/geometry/pins.py` | The printed pin with a spring head and its clip (decisions 73-83; the design's source and formulas in `docs/pin_design/`): sizes from the pin size, the grip and the extra hole size (`PinSpec`), the head spring's beam model (cached per size), where the clip stops and the forces, the pin and clip solids, the pin file (each pin with its clip), the keyed hole cutter with its bevels, the fit test. |
 | `flangecutter/static/` | The page: `index.html`, `app.css`, `js/main.js` (wiring and state), `js/viewer.js` (3D), `js/panel.js` (steps and fields), `js/cutview.js` (2D SVG), `js/api.js` (fetch helpers), `vendor/three/` (three.js r187, unmodified). |
 
 ## Coordinate conventions
@@ -109,9 +109,10 @@ details in the log).
                       "tool_clearance": 12, "end_margin": 3}}]}
 ```
 
-A cut with pins has `"bolt": "pin"` and the pin numbers among its params (`pin_diameter`,
-`pin_hole_clearance`, `pin_preload`); its `nut_pocket_half` is the side the pins go in from, its
-`fastening` is kept but ignored. Every cut carries every parameter (decision 59).
+A cut with pins has `"bolt": "pin"` and the pin numbers among its params (`pin_diameter`, the pin
+size across the flange, and `pin_hole_clearance`); its `nut_pocket_half` is the side the pins go in
+from, its `fastening` is kept but ignored. Every cut carries every parameter (decision 59); the snap
+pin's old `pin_preload` is ignored like any unknown key (decision 80).
 
 `null` means automatic. The spec's single-cut form (the cut's fields at the top level, with
 `count`) is still accepted; unknown parameters such as the spec's `overlap` are ignored. The **settings file** (Save settings, and `settings.json` in the ZIP)
@@ -120,21 +121,24 @@ cut objects, so loading it is just sending its cuts.
 
 **Preview response**, per cut: `frame` (origin, x_axis, y_axis, normal), `error` (or null),
 `section` and `flange` (polygons as `{"exterior": [[x, y], …], "holes": [[[x, y], …], …]}`),
-`bolts` (`xy`, `xyz`, `blocked`), `bolt_line` and `free` (polylines: the whole bolt line and the
+`bolts` (`xy`, `xyz`, `blocked`; for pins also `axis`: across the flange, outward), `bolt_line` and
+`free` (polylines: the whole bolt line and the
 stretches where bolts may go), `crossings` (lines where other cuts cross this plane), `cavities`
 (label points), `derived` (thickness, width, bolt_line, hole_diameter, washer, bolt_length, grip,
-pocket size, how far the bolt line moved; `kind` "bolt" or "pin", and `pin`: diameter, head,
-head_height, barb, length; `washer` is the pin head for pins), `count`, `suggested_count`, `warnings`.
+pocket size, how far the bolt line moved; `kind` "bolt" or "pin", and `pin`: diameter (the pin size),
+thickness, head [length, width], head_height, hole [across, along], length, clip [length, width,
+height]; `washer` is 1.5 × the pin size for pins), `count`, `suggested_count`, `warnings`.
 A cut with an error has only `frame`, `error` and its own `derived` (decision 72). Top level:
 `warnings` that involve two cuts, `ms`.
 
 **Generate response**: `parts[]` (`name`, `file`, `url`, `signature`, `volume_cm3`, `size`,
 `triangles`, `face_down`, `cuts`, `bolts`, `pins`, `overhang_cm2`, `to_world`, `explode`), `cuts[]`
 (bolt spec, nuts, washers, flange values, `joins`: which parts the cut bolts together, with how many
-bolts, `kind`, and for pin cuts `pin`: diameter, length, grip, head_side, push_from, needed, spares,
-count; the keys named `bolts` count the pins of a pin cut), `hardware` (shopping list for all cuts;
-pin cuts buy nothing), `pins[]` (per pin cut: `cut`, `count`, `needed`, `spares`, `diameter`,
-`length`, `flange_thickness`, `grip`, `hole_diameter`, `head_side`, `push_from`, `same_as`, `size`,
+bolts, `kind`, and for pin cuts `pin`: diameter, length, grip, hole, head_side, push_from, needed,
+spares, count; the keys named `bolts` count the pins of a pin cut), `hardware` (shopping list for all
+cuts; pin cuts buy nothing), `pins[]` (per pin cut, pins and clips: `cut`, `count`, `needed`, `spares`,
+`diameter`, `length`, `flange_thickness`, `grip`, `hole_diameter`, `hole`, `clip`, `head_side`,
+`push_from`, `same_as`, `size`,
 `triangles`, `file`, `url`), `fit_tests[]` (`cuts`, `diameter`, `flange_thickness`, `hole_diameter`,
 `size`, `triangles`, `file`, `url`), `warnings` (each `{code, message, action}`), and `preview` (the
 final 2D layout).
@@ -267,24 +271,31 @@ Per cut, in that cut's plane coordinates (`cutter.section` and `cutter.layout`):
 7. **Tool clearance**: the mold beyond each flange face, over that face's tool height, is projected
    onto the plane once per face and height and kept on the section (`Section.shadows`,
    `_add_shadows`); a bolt is blocked if its tool disc (washer/2 + 0.5 mm) overlaps the union of the
-   two faces' shadows. Bolts: the tool clearance on both faces. Pins (`_tool_heights`, decision 69):
-   the head side over max(tool clearance, pin length + 8 mm), because a pin goes in only along its
-   axis from there; the barb side over the tool clearance (pliers). While any bolt or pin is blocked
-   the bolt line moves out 1 mm (up to 6 mm); of equal steps the first stays (decision 16); when
-   every step is blocked a pin cut keeps the least mold in its discs (decision 71). The shadows
-   are even-odd regions (`_cs_to_shapely`, decision 70).
+   two faces' shadows. Bolts: the tool clearance on both faces. Pins (`_tool_heights`, decisions 69
+   and 78) test boxes turned with the flange (`_pin_axes`: across the flange from the nearest point
+   of the chain the pin line was offset from), each against its own face's shadow: on the head side
+   the head (d × head length, + 0.5 mm) over max(tool clearance, pin length + 8 mm), because a pin
+   goes in only along its axis from there; on the other side the pin's end and the clip's path, out
+   past the flange edge to where the clip starts, over the tool clearance (fingers) and never less
+   than the pin's end needs (`PinSpec.far_room`, `_pin_heights`). While any bolt or
+   pin is blocked the bolt line moves out 1 mm (up to 6 mm); of equal steps the first stays
+   (decision 16); when every step is blocked a pin cut keeps the least mold in its boxes (decision
+   71). The shadows are even-odd regions (`_cs_to_shapely`, decision 70).
 8. **Checks and warnings**: wall angle (95th percentile of the flange-side lean), bolt spacing,
-   washer fit (on both outer faces of the flange, z = ±T) or, for pins, `pin_fit` (the head disc
-   on the full four-layer stack, `Layout.stack`), blocked bolts or, for pins, `pin_no_room` (no
-   room on the head side) and `bolts_blocked` (no room for pliers), count raised, stretches
-   without room for a bolt. Pin cuts get pin words in every text; the derive step adds
-   `pin_flange_thin` and `pin_weak` (decision 60).
+   washer fit (on both outer faces of the flange, z = ±T) or, for pins, `pin_fit` (the head and
+   the clip's seat beside the pin on the full four-layer stack, `Layout.stack`), blocked bolts or,
+   for pins, `pin_no_room` (no room on the head side) and `bolts_blocked` (no room to slide the clip
+   in), `pin_clips_close` (the clip paths of neighbouring pins overlap where the flange curves round a
+   hollow), count raised, stretches without room for a bolt. Pin cuts get pin words in every text; the
+   derive step adds `pin_design` if the design's own checks fail (never inside the field ranges).
 
 **Crossing cuts.** A bolt position p of cut i is kept only if, for every other cut j,
 `max(0, |dist(p, plane j)| − (T_i + max(H_i, protrusion_i))·|cos θ|) − r_i·sin θ ≥ T_j + protrusion_j + 0.5 mm`,
 where θ is the angle between the planes, H the tool height of the side that faces plane j
-(`_tool_heights`), r = washer (pin head)/2 + 0.5 mm and protrusion = how far bolt end, nut, head, pin
-head or pin tip stick out of a flange face. So holes, washers, nuts and
+(`_tool_heights`), r = washer/2 + 0.5 mm and protrusion = how far bolt end, nut, head, pin head or
+pin end stick out of a flange face. A pin uses, for each side on its own, how far that side's box
+reaches towards plane j (the head on the head side, the clip's path on the other) instead of r, and
+the nearer side counts (decision 78). So holes, washers, nuts and
 tools of one cut never meet the other cut's flange or hardware. Two cuts must cross inside the
 wall at 15° or more, or keep their flanges apart; this is judged from where each plane lies
 relative to the other cut's wall section.
@@ -292,8 +303,9 @@ relative to the other cut's wall section.
 Then, once for all cuts (`cutter.generate`):
 
 9. **Solid**: mold ∪ every flange solid − every bolt hole and nut pocket, or pin hole
-   (`pins.hole_cutter`: d + clearance on the circumscribed 48-gon, a 0.6 mm bevel on the head-side
-   face, a 0.3 mm bevel at both cut faces with a 0.1 mm band across the plane). Only **then** split by
+   (`pins.hole_cutter`: the pin's bar section grown by half the extra size on each side, mitred, turned
+   with the flange so its big bevels face the wall; a 0.6 mm bevel on the head-side face, a 0.3 mm
+   bevel at both cut faces with a 0.1 mm band across the plane). Only **then** split by
    every plane in turn. A flange solid (`cutter._flange_solid`) is one slab from −T to +T when one
    outline serves it. Otherwise it is a core over the cut-face outline from −T/2 to T/2, minus
    trimming prisms for the inner layers that start 0.02 mm off the plane, plus the outer layers
@@ -316,16 +328,18 @@ Then, once for all cuts (`cutter.generate`):
     slightly fewer triangles than its solid (`triangles` in the generate response counts the
     solid).
 14. **Pins** (`cutter._pin_prints`, `geometry/pins.py`): every pin cut gets a `PinPlate`: its pins
-    plus 2 spares, each lying on a flat side, in rows at most 170 mm wide (a warning when larger),
-    built with `Manifold.compose` (disjoint copies, no boolean). Every distinct pin (`PinSpec`: d,
-    grip = 2T, hole clearance, preload) gets one `FitTest`: two 24 mm squares at the cut's T with
-    one hole, split last, and one pin. Each pin is checked once (`pin_ok`: watertight after export
-    and reload, one body, genus 0); each file is checked for watertightness (`_prints_ok`). The pin
-    solid: head, neck, shaft and barbs are convex hulls of circles with a half-step phase, sharing
-    their end rings exactly; each barb is clipped inside the slot; the flats cut the whole pin; the
-    V slot (widths from `slot_rule`: the barb end as wide as printing allows, the head end as narrow
-    as the strain rule allows) is turned into place by a rotation. Pins are never parts.
-    `_sideways` warns when a pin cut's holes print sideways in parts that lie on another cut's face.
+    plus 2 spares, each pin on its wall-side face with its clip (flat) beside it, in rows at most
+    170 mm wide (a warning when larger), built with `Manifold.compose` (disjoint copies, no boolean).
+    Every distinct pin (`PinSpec`: d, grip = 2T, extra hole size) gets one `FitTest`: two flange
+    pieces as wide as the flange at the cut's T with one hole, split last, the far-side piece with a
+    rib for the wall, one pin and one clip. Each pin and clip is checked once (`pin_ok`: watertight
+    after export and reload, one body each, genus 0); each file is checked for watertightness
+    (`_prints_ok`). The solids follow the design formula for formula: the head is the arch, the stop
+    pads and the neck as one yz profile extruded across the bar; the bar with its chamfered end is one
+    convex hull; each groove is the staircase roof as an xz profile extruded along the flange; the
+    clip is chamfered prisms (hulls) and two lip profiles minus small bottom chamfers. Every profile
+    is turned into place by a rotation, never a mirror. Pins are never parts. `_sideways` warns when a
+    pin cut's holes print sideways in parts that lie on another cut's face.
 
 ### Pitfalls (found the hard way; keep them)
 
@@ -429,16 +443,22 @@ Then, once for all cuts (`cutter.generate`):
 - **Pins are never Parts.** They have their own lists, routes and ZIP entries; a pin file is the one
   multi-body STL, every body on z = 0. Keep `pin_fit` on the full four-layer stack: a pin is made for
   2T and is loose where an end cut thins the flange.
-- **Pin solids**: half-step ring phase (no vertex on a flat or slot plane), consecutive hulls share
-  rings exactly, the barb clip lies inside the slot, the slot is turned by a rotation (never a
-  mirror); the hole's joint bevel keeps a 0.1 mm band across the plane (no face on it).
+- **Pin and clip solids**: port the design formula for formula (`docs/pin_design/wedge_model.py` of the design
+  package is the reference; a test checks its numbers). Profiles are made counterclockwise before
+  `CrossSection` and turned into place by rotations (never a mirror); the hole's joint bevel keeps a
+  0.1 mm band across the plane (no face on it). The step corners must stay on 0.2 mm layer
+  boundaries in print (the pin prints on its wall-side face): change `LANDING`, `STEP` or the shift
+  only in whole layers.
+- **Pin holes turn with the flange**: x across the flange comes from the chain the pin line was
+  offset from (`_pin_axes`, the chain about c away), never from the nearest chain alone: another
+  wall can be nearer.
 - **Test each flange face on its own.** One shadow for both faces would let a pin's insert room on
-  the head side count on the barb side. And `_cs_to_shapely` is even-odd: a region can lie in
+  the head side count on the clip side. And `_cs_to_shapely` is even-odd: a region can lie in
   another region's hole (a narrowing wall's far band).
 - **A hidden page field is force-cleared** (`setField(…, true)` in `panel.js`), or a red value in a
   field that does not apply blocks Generate.
-- **The slot rule costs about 0.1 s** per new (d, grip, preload); `slot_rule`, `mechanics`,
-  `pin_solid` and `pin_ok` are cached.
+- **The head spring's solve costs about 0.1-0.5 s** per new pin size (60 bisections of the beam
+  model); `head`, `mechanics`, `pin_solid`, `clip_solid` and `pin_ok` are cached.
 - **trimesh 5** `fix_normals()` silently needs scipy; call the repair steps one by one.
 - **trimesh caches** re-hash the whole mesh on every access to `face_normals` and `bounds`; the
   model keeps plain copies.
@@ -485,10 +505,11 @@ Then, once for all cuts (`cutter.generate`):
   leave a sliver of flange up to about 2 mm past the edge: 9 mm³ on one of its 24 cuts.
 - **No wedge fill within W of the mold's edge**: there, only the 0.6 mm strip reaches into the
   wall.
-- **Printed pins are beam theory only** (±30 % on forces; nothing printed before the field test,
-  docs/ACCEPTANCE.md A11): prongs may crack in a cold room or the catch slip earlier. Printed hole
-  sizes vary by printer: the fit test and Extra pin hole size. The 8 mm push room on the head side is
-  an estimate: on curved molds many pins of Inside flanges get `pin_no_room`.
+- **Printed pins are beam theory** (PLA values) with one print test (docs/ACCEPTANCE.md A11):
+  the pull is 18-29 N per pin by the model; a softer plastic pulls less. The stack range the steps
+  cover (2T - 0.3 to 2T + 1.2 mm) is an assumption: a stack outside it cannot be locked. Printed hole
+  sizes vary by printer: the fit test and Extra pin hole size. The 8 mm push room on the head side and
+  the clip's path are estimates: on curved molds many pins of Inside flanges get a room warning.
 - **Pin holes printed sideways** (in parts that lie on another cut's face) come out a little tight: a
   warning only.
 - **Pin files deeper than 170 mm** are not split: a warning, the user prints them in batches.
@@ -532,12 +553,12 @@ as in 1.0.1 apart from the end cuts and the label-noise fill (`_fill_gaps`, abou
 on two real molds); on the six real molds the preview took 0.81 s (median) and at
 most 3.0 s on that laptop (validation run of 1.0.2).
 
-Version 1.1.0 (pins): a preview costs about 0.1 s more once per new pin (the slot rule, then
-cached); a pin cut's section gets four shadows (both faces over the tool clearance and over the
-insert room, 25-171 ms at 32,000-416,000 triangles) against two for bolts (12-66 ms, as the one
-shadow of 1.0.2). Generate builds a pin file in about 70 ms for 10 pins and 0.4-0.5 s for 102 pins,
-plus the fit test. A change of the tool clearance, the pin diameter or the preload adds shadows to
-the cached section instead of recomputing it.
+Version 1.1.0 (pins): a preview costs about 0.1-0.5 s more once per new pin size (the head spring's
+solve, then cached); a pin cut's section gets four shadows (both faces over the tool clearance and
+over the insert room, 25-171 ms at 32,000-416,000 triangles) against two for bolts (12-66 ms, as the
+one shadow of 1.0.2). Generate builds a pin file in about 40 ms for 10 pins and clips (11,000
+triangles) and 0.5 s for 102 (116,000 triangles, 5.8 MB), plus the fit test (15 ms). A change of the
+tool clearance or the pin size adds shadows to the cached section instead of recomputing it.
 
 Each cut's section is cached on the model, so moving one cut recomputes only that cut's section;
 the other cuts are laid out again from their cached sections. The page shows a progress bar during
@@ -553,7 +574,7 @@ Generate (`/api/progress`).
 - **Parameter**: add a `Param` to `PARAMS` (label, unit, range, default, help, `kinds`); the page
   builds the field from the metadata and hides it for the fasteners not in `kinds`; use the value in
   `bolts.derive()`.
-- **Printed fastener** (the snap pin is the example): its parameters with `kinds`; a branch in
+- **Printed fastener** (the pin and clip are the example): its parameters with `kinds`; a branch in
   `bolts.derive()` that returns a `Derived` with its own spec (`pin`) and `bolt`/`fastening` None;
   a catalog entry; its solids in their own module; its hole cutter in `cutter._fastening_cutters()`;
   its tool heights in `cutter._tool_heights()`; its prints in `cutter.generate()` and `Result`; routes

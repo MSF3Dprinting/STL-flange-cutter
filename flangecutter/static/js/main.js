@@ -65,8 +65,15 @@ function cleanSettings(raw, replaced = []) {
   if (keep(d.count, Number.isInteger(d.count) && within(d.count, c.count.min, c.count.max),
     pin ? 'number of pins' : 'number of bolts')) o.count = d.count;
   if (keep(d.spacing, within(d.spacing, c.spacing.min, c.spacing.max), pin ? 'pin spacing' : 'bolt spacing')) o.spacing = d.spacing;
+  // the snap pins of the first 1.1.0 test build saved pin_preload with every cut: their hole size was found for
+  // round holes, not the keyed holes of the pins with clips, so it goes back to the standard value (decision 80)
+  const snapPins = !!raw.params && typeof raw.params === 'object' && 'pin_preload' in raw.params;
   for (const p of c.params) {                  // empty (null) = the automatic or standard value
     const v = raw.params?.[p.key], name = (pin && p.pin_label ? p.pin_label : p.label).toLowerCase();
+    if (snapPins && p.key === 'pin_hole_clearance') {
+      if (v != null && v !== p.default) replaced.push(`${name} (set for the old snap pins)`);
+      continue;
+    }
     if (keep(v, v === null || within(v, p.min, p.max), name) && v !== null) out.params[p.key] = v;
   }
   return out;
@@ -178,7 +185,7 @@ function drawCut() {
   $('key-blocked').hidden = !marks.blocked;
   const kind = p && !p.error ? p.derived.kind : cut ? panel.kindOf(cut.bolt) : 'bolt';    // of what is drawn
   for (const e of document.querySelectorAll('#cutview [data-pin]')) e.textContent = e.dataset[kind];
-  $('key-blocked').title = kind === 'pin' ? 'The wall is in the way of pushing in or taking out this pin'
+  $('key-blocked').title = kind === 'pin' ? 'The wall is in the way of pushing in this pin or sliding in its clip'
     : 'The wall is in the way of a tool for this bolt';
 }
 
@@ -370,7 +377,7 @@ const actions = {
     const cut = selCut(), fresh = factorySettings();
     if (panel.kindOf(cut.bolt) === 'pin') fresh.bolt = state.catalog.pin.key;   // a site without bolts never gets M4 back
     // the pin fit belongs to the printer (the fit test found it): a reset never undoes it
-    for (const key of ['pin_hole_clearance', 'pin_preload']) fresh.params[key] = cut.params[key];
+    fresh.params.pin_hole_clearance = cut.params.pin_hole_clearance;
     Object.assign(cut, fresh);
     edited(cut, true);
     refresh();

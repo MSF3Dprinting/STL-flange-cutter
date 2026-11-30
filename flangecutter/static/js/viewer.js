@@ -129,13 +129,15 @@ function buildOverlay(cut, size) {
       g.add(new THREE.LineLoop(new THREE.BufferGeometry().setFromPoints(ring(r)), line));
     }
   }
-  // bolts, red where the wall blocks the tool
-  const r = d.hole_diameter / 2;
-  const rod = new THREE.CylinderGeometry(r, r, 2 * d.thickness + 6, 16).rotateX(Math.PI / 2);
+  // bolts (pins: the keyed bar, turned with the flange), red where the wall blocks the tool
+  const r = d.hole_diameter / 2, long = 2 * d.thickness + 6;
+  const rod = d.pin ? new THREE.BoxGeometry(d.pin.hole[0], d.pin.hole[1], long)
+    : new THREE.CylinderGeometry(r, r, long, 16).rotateX(Math.PI / 2);
   const ok = new THREE.MeshStandardMaterial({ color: BOLT }), bad = new THREE.MeshStandardMaterial({ color: BLOCKED });
   for (const b of cut.bolts) {
     const m = new THREE.Mesh(rod, b.blocked ? bad : ok);
     m.position.set(b.xy[0], b.xy[1], 0);
+    if (d.pin && b.axis) m.rotation.z = Math.atan2(b.axis[1], b.axis[0]);
     g.add(m);
   }
   // other cuts that cross this one
