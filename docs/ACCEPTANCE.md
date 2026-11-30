@@ -10,8 +10,9 @@ portable ZIP, the only package since 1.0.1 (decision 46), built with `build\buil
 (unsigned). Version 1.0.2 was checked on 2026-11-19 by the automatic tests and the real-mold run of
 A10, and with its portable ZIP (unsigned, smoke-tested by the build script): the unzipped app
 opened both field molds of A10 without warnings and cut them on both flange sides. Version 1.1.0
-(printed pins) was checked on 2026-11-26 by the automatic tests (A11); **it goes to the field only
-after the field test of A11** (owner). Most checks were run by script; the evidence is in the commit
+(printed pins) was checked on 2026-11-26 by the automatic tests (A11); its snap pins failed the first
+field print (2026-11-27) and were replaced by pins with clips, checked by the automatic tests on
+2026-11-29, and print-tested by the owner on 2026-11-30, who then released it (A11). Most checks were run by script; the evidence is in the commit
 messages and `docs/DECISIONS.md`. Everything not ticked is still **open**.
 
 ## A. Spec checklist (section 8)
@@ -68,7 +69,7 @@ messages and `docs/DECISIONS.md`. Everything not ticked is still **open**.
 
 - [x] Automated (`tests/test_geometry.py`, `tests/test_ui.py`): `samples\demo_mold.stl`, lengthwise
   cut, 8 × M4: two parts, watertight after STL export and reload, no overlap, no flange in the cavity.
-  The same cut with pins (automated): two parts, the pin file and the fit test.
+  The same cut with pins (automated): two parts, the pin file (pins and clips) and the fit test.
 - [ ] **By hand:** in the app, open the sample, **Across Y**, Generate, download both parts.
 
 ### A7. PrusaSlicer opens the parts without repair warnings
@@ -155,21 +156,39 @@ messages and `docs/DECISIONS.md`. Everything not ticked is still **open**.
 
 ### A11. Printed pins (1.1.0)
 
-- [x] Automated (2026-11-26, `tests/`): every pin the settings allow is one watertight body that
-  prints lying on a flat side; the pin in its hole overlaps only in the preload zone; pin files and
-  fit tests are watertight; pin cuts on the demo mold (both head sides) and the test mask; two pin
-  cuts; pin and bolt cuts crossing (sideways holes); the room to push pins in; the API and the page
-  (Pin button, hidden fields, downloads, ZIP, saved settings, Reset). The forces are a beam model
-  (±30 %): nothing was printed yet.
-- [ ] **Field test (release gate):** on the field printer(s), the fit test with the default values:
-  the pin goes in with a thumb, clicks, and holds the squares together. Try Extra pin hole size 0.0
-  and 0.2 too, and note the best values per printer.
-- [ ] A pin comes out with pliers and goes back once; a cut pin comes out.
+- [x] Automated (2026-11-26, `tests/`), snap pins: superseded. They failed the first field print
+  (2026-11-27, one mask): they did not go all the way through and could not click, and the barbs were
+  too small and weak (decision 73).
+- [x] Automated (2026-11-29, `tests/`), pins with clips: the formulas give every number of the
+  design's return sheet (the pin and clip also matched its exported STLs, checked once by script: the
+  clip exactly, the pin within 0.07 mm³); every pin and clip the settings allow is one watertight body
+  that prints on its face
+  without support; with the head pressed the clip slides in and stops at its step, and with the head
+  let go the step holds it, for every stack from 2T - 0.3 to 2T + 1.2 mm; the pin fits its keyed hole
+  one way round only; pin files and fit tests are watertight; pin cuts on the demo mold (both head
+  sides, holes turned with the flange) and the test mask; two pin cuts; pin and bolt cuts crossing
+  (sideways holes); the room to push pins in and slide the clips in; the API and the page (Pin button,
+  hidden fields, pin heads drawn turned in the 2D view, downloads, ZIP, saved settings, Reset). The
+  forces are a beam model with PLA values.
+- [x] **Print test** (owner, 2026-11-30): a test plate made with the app's own code (its fit tests with
+  holes +0.2, +0.3 and +0.4, a thin stack of 11.7 mm and a thick stack of 13.0 mm, for 8 mm pins in
+  6 mm flanges), used instead of the design's kit (its strips pair hole +0.2 with +0.4). The owner's
+  answers: a. hole +0.3 "feels the best" (the default); b. with the head pressed the clip goes in
+  "easy but firm enough"; c. "it feels okay, I can pull apart by hand"; d. shaken, knocked and
+  carried, the clip does not move "above reasonable threshold"; e. thick stack: it goes in and locks,
+  "but hard"; f. thin stack: "still tight enough"; g. the next day: "reasonably" tight; h. taken
+  apart and put back three times: no crack, no bent spring.
+- [x] **Release gate:** after the print test the owner released 1.1.0 ("Overall feeling is good",
+  2026-11-30, decision 83).
+- [x] A pin comes out (press the head, slide the clip out) and goes back three times without cracks
+  (print test, h).
+- [ ] The flange stack of a printed mold, measured (the steps assume 2T - 0.3 to 2T + 1.2 mm).
 - [ ] The sample (or a smaller mold) with pins: assembled, it holds by itself and opens again.
 - [ ] A cross cut with pins and bolts: the sideways warning shows, and the sideways holes take a pin
   (or need opening a little).
 - [ ] A real face-mask mold cut through the nose with pins, Outside and Inside: the pins flagged "no
-  room to push" really cannot go in, and the others go in with a thumb (checks the 8 mm push room).
+  room to push" really cannot go in, the clips flagged "in the way" really cannot slide in, and the
+  others go in with a thumb (checks the 8 mm push room and the clip's path).
 - [ ] PrusaSlicer opens a pin file and a fit test without repair warnings.
 - [ ] 1366 × 768: Pin on the same line as M3-M6.
 - [ ] A 1.1.0 settings file with pins opened in 1.0.2: the notice "cut 1 bolt size".

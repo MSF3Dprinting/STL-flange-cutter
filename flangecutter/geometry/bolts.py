@@ -45,14 +45,13 @@ SPACING_PLAY = 2.0         # bolts at least washer diameter + this apart
 SUGGEST_PITCH = 50.0       # suggested count: one bolt per this much bolt line
 MAX_CUTS = 6
 
-PIN_KEY = "pin"                 # the value of a cut's "bolt" key that means printed snap pins
+PIN_KEY = "pin"                 # the value of a cut's "bolt" key that means printed pins with clips
 PIN_LABEL = "Pin"
-PIN_HELP = "Printed snap pins instead of bolts and nuts. Flange Cutter makes them with the parts."
-PIN_SPARES = 2                  # owner: every pin file has 2 spare pins
+PIN_HELP = "Printed pins with clips instead of bolts and nuts. Flange Cutter makes them with the parts."
+PIN_SPARES = 2                  # owner: every pin file has 2 spare pins (and 2 spare clips)
 PIN_SUGGEST_PITCH = 35.0        # suggested count: one pin per this much pin line (bolts: SUGGEST_PITCH)
 PIN_MIN_THICKNESS = 6.0         # automatic thickness with pins = max(this, ceil(0.6 d))
 PIN_THICKNESS_PER_D = 0.6
-PIN_D_MAX = 12.0                # the largest pin (the pin_weak advice tries it)
 
 
 @dataclass(frozen=True)
@@ -95,7 +94,7 @@ PARAMS: tuple[Param, ...] = (
     Param("thickness", "Flange thickness", "mm", 2.0, 20.0, None,
           "Thickness of the flange on each part. Empty = automatic.", advanced=False,
           pin_help="Thickness of the flange on each part. Empty = automatic (6 mm for pins up to 10 mm, 7 or 8 mm "
-                   "for larger pins). The pins are made to fit it. Thicker or thinner, they hold less."),
+                   "for larger pins). The pins are made to fit it: a thicker flange needs longer pins."),
     Param("width", "Flange width", "mm", 4.0, 80.0, None,
           "How far the flange sticks out from the wall. Empty = automatic.", advanced=False),
     Param("hole_diameter", "Hole diameter", "mm", 2.0, 14.0, None,
@@ -103,30 +102,32 @@ PARAMS: tuple[Param, ...] = (
           kinds=("bolt",)),
     Param("wall_gap", "Gap washer to wall", "mm", 0.0, 10.0, 1.0,
           "Free space between the washer and the wall.",
-          pin_label="Gap pin head to wall", pin_help="Free space between the pin head and the wall."),
+          pin_label="Gap pin to wall", pin_help="Free space between the wall and the strip the flange keeps for "
+                                                "each pin. The strip is 1.5 times the pin size wide. The pin head "
+                                                "is narrower, so it stays a little further from the wall."),
     Param("edge", "Edge margin", "mm", 0.0, 20.0, 2.0,
-          "Flange material outside the washer.", pin_help="Flange material outside the pin head."),
+          "Flange material outside the washer.", pin_help="Flange material outside the strip kept for each pin. "
+                                                         "The clip sticks out past the flange edge."),
     Param("hole_clearance", "Extra hole size", "mm", 0.0, 1.0, 0.2,
           "Added to the ISO hole size so the bolt fits through a printed hole.", kinds=("bolt",)),
     Param("max_wall_angle", "Wall angle limit", "deg", 0.0, 60.0, 25.0,
           "Warn when the wall meets the cut more than this far from square."),
     Param("tool_clearance", "Tool clearance", "mm", 0.0, 40.0, 12.0,
           "Free space needed above each bolt head and nut for a tool.",
-          pin_help="Free space needed beyond each flange face for pliers. On the side the pins go in from, Flange "
-                   "Cutter also keeps room for the whole pin and your thumb: the pin length plus 8 mm, or this value "
-                   "if it is larger."),
+          pin_help="Free space needed beyond each flange face for your fingers. On the side the pins go in from, "
+                   "Flange Cutter keeps room for the whole pin and your thumb: the pin length plus 8 mm, or this "
+                   "value if it is larger. On the other side the clip needs this room where it slides in from the "
+                   "flange's outer edge."),
     Param("end_margin", "End distance", "mm", 0.0, 30.0, 3.0,
           "Extra distance from an open end of the flange to the first bolt.",
           pin_help="Extra distance from an open end of the flange to the first pin."),
-    Param("pin_diameter", "Pin diameter", "mm", 8.0, 12.0, 8.0,
-          "Diameter of the pin shaft. The pin head is 1.5 times as wide.", advanced=False, kinds=("pin",)),
-    Param("pin_hole_clearance", "Extra pin hole size", "mm", -0.2, 0.5, 0.1,
-          "Added to the pin diameter for the holes, because printed holes come out a little small. Less is "
-          "tighter, more is looser. Check it with the fit test. Use less than 0 only if the fit-test pin is loose "
-          "at 0.", kinds=("pin",)),
-    Param("pin_preload", "Pin preload", "mm", 0.0, 0.4, 0.2,
-          "How hard each pin pulls the two flanges together. More holds tighter, but if the flanges print a "
-          "little thick, the pin may not click in.", kinds=("pin",)),
+    Param("pin_diameter", "Pin size", "mm", 8.0, 12.0, 8.0,
+          "Width of the pin across the flange. The pin is a bar three quarters as thick, and its spring head is "
+          "12 mm longer than that along the flange.", advanced=False, kinds=("pin",)),
+    Param("pin_hole_clearance", "Extra pin hole size", "mm", -0.2, 0.5, 0.3,
+          "Added to the pin size for the holes, because printed holes come out a little small. Less is tighter, "
+          "more is looser. Check it with the fit test. Use less than 0 only if the fit-test pin is loose at 0.",
+          kinds=("pin",)),
 )
 PARAM_BY_KEY = {p.key: p for p in PARAMS}
 COUNT_RANGE = (1, 100)
@@ -169,8 +170,14 @@ class Derived:
 
     @property
     def footprint(self) -> float:
-        """Diameter of what sits on the flange face around a hole: the washer, or the pin head."""
-        return self.pin.head_d if self.pin else self.bolt.washer
+        """Room kept across the flange around a hole: the washer's diameter, or 1.5 d for a pin (its head and
+        bar are d wide; this is the layout the pin and clip were designed for)."""
+        return self.pin.across if self.pin else self.bolt.washer
+
+    @property
+    def along(self) -> float:
+        """Half the length along the flange of what sits on a flange face: the washer, or the pin head."""
+        return self.pin.head_len / 2 if self.pin else self.bolt.washer / 2
 
     @property
     def suggest_pitch(self) -> float:
@@ -186,17 +193,19 @@ class Derived:
 
     @property
     def envelope_r(self) -> float:
-        """Radius of the free space a tool needs around a bolt or pin (POC: washer/2 + 0.5)."""
+        """Radius of the free space a tool needs around a bolt (POC: washer/2 + 0.5). Pins test boxes turned
+        with the flange instead (cutter: the head on the head side, the clip's path on the other side)."""
         return self.footprint / 2 + 0.5
 
     @property
     def min_spacing(self) -> float:
-        return self.footprint + SPACING_PLAY
+        """Washer diameter, or pin head length, plus SPACING_PLAY."""
+        return 2 * self.along + SPACING_PLAY
 
     @property
     def protrusion(self) -> float:
         """How far hardware sticks out of a flange face: bolt end (behind washer and nut) or head; for pins the
-        pin head or its tip past the far face.
+        pin head or its far end past the far face.
 
         Head height taken as the nominal diameter (socket head, ISO 4762); a hex head is lower.
         """
@@ -207,8 +216,10 @@ class Derived:
 
     def as_dict(self) -> dict:
         pin = None if self.pin is None else {
-            "diameter": self.pin.d, "head": self.pin.head_d, "head_height": self.pin.head_h,
-            "barb": self.pin.barb_d, "length": self.pin.length}
+            "diameter": self.pin.d, "thickness": round(self.pin.w, 2),
+            "head": [round(self.pin.head_len, 2), self.pin.d], "head_height": round(self.pin.head_h, 2),
+            "hole": [self.pin.hole_d, self.pin.hole_w], "length": round(self.pin.length, 2),
+            "clip": [round(self.pin.clip_len, 2), round(self.pin.clip_wid, 2), pins.CLIP_H]}
         return {"thickness": round(self.thickness, 2), "width": self.width,
                 "hole_diameter": round(self.hole_d, 2), "washer": self.footprint,
                 "bolt_length": self.bolt_length, "grip": round(self.grip, 2),
@@ -242,26 +253,18 @@ def pin_thickness(d: float) -> float:
 
 
 def _derive_pin(p: dict) -> Derived:
-    """The values of a pin cut. The fastening and the bolt hole fields are ignored."""
+    """The values of a pin cut. The fastening and the bolt hole fields are ignored. The pin works for every size
+    and thickness the fields allow (the design was checked for d 8 to 12 and T 2 to 20); its own checks still
+    run, so a later change of the design values cannot slip through unseen."""
     d = pins.q(p["pin_diameter"])
     auto = pin_thickness(d)
     thickness = float(p["thickness"] or auto)
-    spec = pins.PinSpec(d, pins.q(2 * thickness), pins.q(p["pin_hole_clearance"]), pins.q(p["pin_preload"]))
-    m, warnings = pins.mechanics(spec), []
-    empty = f"leave Flange thickness empty (automatic: {auto:g} mm)"
-    if m["strain"] > pins.STRAIN_LIMIT:
-        warnings.append(warning("pin_flange_thin", f"The flange is too thin for {d:g} mm pins. They may crack "
-                                                   "when you press them in.", f"Make the flange thicker, or {empty}."))
-    elif m["pull_out"] < pins.PULL_MIN:
-        if thickness < auto:
-            action = f"Make the flange thicker, or {empty}."
-        else:   # a longer prong is softer: the slot cannot close any further (SLOT_MIN)
-            big = pins.mechanics(pins.PinSpec(PIN_D_MAX, spec.grip, spec.hole_clearance, spec.preload))
-            larger = d < PIN_D_MAX and big["pull_out"] >= pins.PULL_MIN and big["strain"] <= pins.STRAIN_LIMIT
-            action = f"{empty[0].upper()}{empty[1:]}" + (", or use a larger pin diameter." if larger else ".")
-        warnings.append(warning("pin_weak", f"In this flange ({thickness:g} mm thick) the {d:g} mm pins hold only "
-                                            f"about {m['pull_out']:.0f} N each, against about 100 N at the "
-                                            "automatic thickness.", action))
+    spec = pins.PinSpec(d, pins.q(2 * thickness), pins.q(p["pin_hole_clearance"]))
+    warnings, wrong = [], pins.problems(spec)
+    if wrong:
+        warnings.append(warning("pin_design", f"The {d:g} mm pins do not suit a {thickness:g} mm flange: "
+                                              f"{'; '.join(wrong)}.",
+                                f"Leave Flange thickness empty (automatic: {auto:g} mm), or choose another pin size."))
     return Derived(bolt=None, fastening=None, thickness=thickness, width=p["width"], wall_gap=p["wall_gap"],
                    edge=p["edge"], hole_d=spec.hole_d, max_wall_angle=p["max_wall_angle"],
                    tool_clearance=p["tool_clearance"], end_margin=p["end_margin"], grip=2 * thickness,

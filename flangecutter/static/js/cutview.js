@@ -45,13 +45,15 @@ export function drawCutView(svg, cut, cutColors) {
   const W = svg.clientWidth, H = svg.clientHeight;
   if (!cut || W < 50 || H < 50) return {};
   const d = cut.derived, washer = (d.washer || 0) / 2;
+  const pinBox = d.pin && cut.bolts.every((b) => b.axis);       // pins: the head and the keyed hole, turned with the flange
+  const reach = pinBox ? Math.max(d.pin.head[0], d.pin.head[1]) / 2 : washer;
   let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
   const grow = (x, y, r = 0) => {
     x0 = Math.min(x0, x - r); y0 = Math.min(y0, y - r);
     x1 = Math.max(x1, x + r); y1 = Math.max(y1, y + r);
   };
   for (const p of [...cut.section, ...cut.flange]) for (const [x, y] of p.exterior) grow(x, y);
-  for (const b of cut.bolts) grow(b.xy[0], b.xy[1], washer);
+  for (const b of cut.bolts) grow(b.xy[0], b.xy[1], reach);
   if (!(x1 > x0) || !(y1 > y0)) return {};
   // room for the labels of crossing lines (right of flat lines, above steep ones) and the scale bar
   const isFlat = (c) => Math.abs(c.line[1][0] - c.line[0][0]) >= Math.abs(c.line[1][1] - c.line[0][1]);
@@ -70,6 +72,13 @@ export function drawCutView(svg, cut, cutColors) {
   for (const b of cut.bolts) {
     const g = add(svg, 'g', { class: b.blocked ? 'cv-blocked' : '' });
     const [cx, cy] = [X(b.xy[0]), Y(b.xy[1])];
+    if (pinBox) {        // head: d across the flange, head[0] along it; hole: hole[0] across, hole[1] along
+      const [ux, uy] = b.axis, box = (across, along) => [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([i, j]) =>
+        pt([b.xy[0] + (i * across * ux - j * along * uy) / 2, b.xy[1] + (i * across * uy + j * along * ux) / 2])).join(' ');
+      add(g, 'polygon', { points: box(d.pin.head[1], d.pin.head[0]), class: 'cv-washer' });
+      add(g, 'polygon', { points: box(d.pin.hole[0], d.pin.hole[1]), class: 'cv-hole' });
+      continue;
+    }
     add(g, 'circle', { cx, cy, r: Math.max(washer * s, 3), class: 'cv-washer' });
     add(g, 'circle', { cx, cy, r: Math.max((d.hole_diameter / 2) * s, 2), class: 'cv-hole' });
   }

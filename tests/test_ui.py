@@ -4,6 +4,7 @@
 The first test also takes the screenshots for the user manual. They go to docs/screenshots/ only when
 FLANGECUTTER_SHOTS=1 is set (PowerShell: $env:FLANGECUTTER_SHOTS = "1"), else to a temporary folder.
 """
+import copy
 import itertools
 import json
 import math
@@ -269,7 +270,8 @@ def test_pins(page, tmp_path, shots):
     page.click("#pin-choice label")
     wait_preview(page, 0, normal=[0, 1, 0], bolts=8)
     expect(page.locator("#generate")).to_be_enabled()          # the hidden red field was cleared
-    assert page.evaluate(f"{STATE}.preview.get({STATE}.cuts[0].id).derived.hole_diameter") == 8.1
+    assert page.evaluate(f"{STATE}.preview.get({STATE}.cuts[0].id).derived.hole_diameter") == 8.3
+    assert page.locator("#cutview-svg polygon.cv-washer").count() == 8        # pin heads: turned boxes, not discs
     expect(page.locator("#cut-list")).to_contain_text("Pin 8 mm · 8 pins · outside")
     expect(page.locator("#step-bolts legend")).to_contain_text("Pins and flange")
     expect(page.locator("#fastening-field")).to_be_hidden()
@@ -293,7 +295,7 @@ def test_pins(page, tmp_path, shots):
     expect(page.locator("#joins")).to_contain_text("pushed in from part B")
     expect(page.locator("#hardware-none")).to_be_visible()
     expect(page.locator("#pins-body tr").nth(0)).to_contain_text("fit test for cut 1")
-    expect(page.locator("#pins-body tr").nth(1)).to_contain_text("pins for cut 1")
+    expect(page.locator("#pins-body tr").nth(1)).to_contain_text("pins and clips for cut 1")
     expect(page.locator("#parts-fastener")).to_have_text("Pins")
     expect(page.locator("#downloads a").first).to_have_text("Download fit test, cut 1")
     scroll_to(page, "step-generate")
@@ -301,9 +303,9 @@ def test_pins(page, tmp_path, shots):
     data = download(page, "Download pins, cut 1", tmp_path).read_bytes()
     assert len(data) == 84 + 50 * int.from_bytes(data[80:84], "little")                     # binary STL
     tm = reload_stl(data)
-    assert tm.is_watertight and len(tm.split(only_watertight=False)) == 10
+    assert tm.is_watertight and len(tm.split(only_watertight=False)) == 20          # 10 pins and 10 clips
     assert len(reload_stl(download(page, "Download fit test, cut 1", tmp_path).read_bytes())
-               .split(only_watertight=False)) == 3
+               .split(only_watertight=False)) == 4
     with zipfile.ZipFile(download(page, "Download all (ZIP)", tmp_path)) as z:
         assert sorted(z.namelist()) == ["demo_mold_fit_test_cut_1.stl", "demo_mold_part_A.stl",
                                         "demo_mold_part_B.stl", "demo_mold_pins_cut_1.stl", "report.txt",
@@ -332,6 +334,15 @@ def test_pins(page, tmp_path, shots):
     page.set_input_files("#settings-input", str(tmp_path / "saved.json"))
     wait_preview(page, 0, normal=[0, 1, 0], bolts=8)
     expect(page.locator("#cut-list")).to_contain_text("Pin 8 mm")
+    expect(page.locator("#p-pin_hole_clearance")).to_have_value("0.2")
+    # settings of the snap-pin test build (they carry pin_preload): their hole size goes back to the standard
+    old = copy.deepcopy(saved)
+    old["cuts"][0]["params"].update(pin_preload=0.2, pin_hole_clearance=0.1)
+    (tmp_path / "old.json").write_text(json.dumps(old), encoding="utf-8")
+    page.set_input_files("#settings-input", str(tmp_path / "old.json"))
+    wait_preview(page, 0, normal=[0, 1, 0], bolts=8)
+    expect(page.locator("#p-pin_hole_clearance")).to_have_value("0.3")
+    expect(page.locator("#warnings")).to_contain_text("cut 1 extra pin hole size (set for the old snap pins)")
     assert page.errors == []
 
 def test_fragile_paths(page):
